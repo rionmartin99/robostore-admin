@@ -1,0 +1,1213 @@
+(() => {
+  'use strict';
+
+  const API_URL = 'https://script.google.com/macros/s/AKfycbxBeaJ7cqXLvgnADdU9gPD2CHPajrjCsSvBVaexAmw2gKe4EceeorekBeZ0clYBaK2V/exec';
+  const STORAGE_TOKEN = 'robostore_admin_token_v1';
+  const STORAGE_ORDERS_CACHE = 'robostore_admin_orders_cache_v1';
+  const DEFAULT_STATUSES = [
+    'Pending Payment',
+    'Paid',
+    'Verified',
+    'Processing',
+    'Shipped',
+    'Completed',
+    'Cancelled',
+    'Refunded'
+  ];
+
+  const state = {
+    token: '',
+    version: '2.0.0',
+    activeTab: 'orders',
+    orders: [],
+    statuses: DEFAULT_STATUSES.slice(),
+    summary: null,
+    fetchedAt: '',
+    filterStatus: 'All',
+    searchQuery: '',
+    selectedOrderRef: '',
+    receiptCache: new Map(), // orderRef -> { dataUrl, fileUrl, fileName, tooLarge, size, error }
+    catalog: null,
+    catalogSearch: '',
+    deferredInstall: null,
+    isOffline: !navigator.onLine,
+    holdTimer: null
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // --- Utilities ---
+  function escapeHtml(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(url) {
+    const s = String(url || '').trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s) || /^data:image\//i.test(s)) return s;
+    return '';
+  }
+
+  function formatCurrency(amount) {
+    const n = Number(amount) || 0;
+    return new Intl.NumberFormat('en-PH', {
+      style: 'currency',
+      currency: 'PHP',
+      minimumFractionDigits: 2
+    }).format(n);
+  }
+
+  function formatDateShort(iso) {
+    const ms = Date.parse(iso || '');
+    if (isNaN(ms)) return iso || '—';
+    return new Date(ms).toLocaleString('en-PH', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+  }
+
+  function formatDateFull(iso) {
+    const ms = Date.parse(iso || '');
+    if (isNaN(ms)) return iso || '—';
+    return new Date(ms).toLocaleString('en-PH', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+  }
+
+  function formatBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b < 1024) return b + ' B';
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+    return (b / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function getBadgeClass(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'paid') return 'badge-paid';
+    if (s === 'verified') return 'badge-verified';
+    if (s === 'processing') return 'badge-processing';
+    if (s === 'shipped') return 'badge-shipped';
+    if (s === 'completed') return 'badge-completed';
+    if (s === 'cancelled' || s === 'refunded') return 'badge-cancelled';
+    return 'badge-pending';
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('visible'), 2800);
+  }
+
+  function copyText(text, label) {
+    const val = String(text || '').trim();
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val)
+        .then(() => showToast(`${label} copied`))
+        .catch(() => fallbackCopy(val, label));
+    } else {
+      fallbackCopy(val, label);
+    }
+  }
+
+  function fallbackCopy(val, label) {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast(`${label} copied`);
+    } catch (_) {
+      showToast('Could not copy');
+    }
+    ta.remove();
+  }
+
+  function saveCache() {
+    try {
+      localStorage.setItem(STORAGE_ORDERS_CACHE, JSON.stringify({
+        orders: state.orders,
+        statuses: state.statuses,
+        summary: state.summary,
+        fetchedAt: state.fetchedAt,
+        version: state.version
+      }));
+      updateCacheInfo();
+    } catch (_) {}
+  }
+
+  function loadCache() {
+    try {
+      const raw = localStorage.getItem(STORAGE_ORDERS_CACHE);
+      if (!raw) return false;
+      const d = JSON.parse(raw);
+      if (d && Array.isArray(d.orders)) {
+        state.orders = d.orders;
+        state.statuses = Array.isArray(d.statuses) && d.statuses.length ? d.statuses : DEFAULT_STATUSES.slice();
+        state.summary = d.summary || null;
+        state.fetchedAt = d.fetchedAt || '';
+        state.version = d.version || state.version;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function updateCacheInfo() {
+    const info = $('settings-cache-info');
+    if (!info) return;
+    if (!state.orders.length) {
+      info.textContent = 'None';
+    } else {
+      info.textContent = `${state.orders.length} orders${state.fetchedAt ? ' (synced ' + formatDateShort(state.fetchedAt) + ')' : ''}`;
+    }
+    const ver = $('settings-version');
+    if (ver) ver.textContent = state.version ? 'v' + state.version : '—';
+  }
+
+  function setOnlineState() {
+    state.isOffline = !navigator.onLine;
+    const banner = $('offline-banner');
+    if (banner) {
+      banner.classList.toggle('hidden', !state.isOffline);
+    }
+  }
+
+  // --- API Client (uses text/plain to bypass CORS preflight on Apps Script) ---
+  async function apiPost(action, payload = {}) {
+    const body = Object.assign({ action }, payload);
+    if (state.token && !body.token) body.token = state.token;
+    const res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body),
+      redirect: 'follow'
+    });
+    if (!res.ok) {
+      throw new Error(`Server returned HTTP ${res.status}.`);
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (_) {
+      throw new Error('Unexpected response from server. Verify the Apps Script deployment URL.');
+    }
+    return data;
+  }
+
+  // --- Auth Flow ---
+  function showAuthScreen(mode, errMsg) {
+    $('app-shell').classList.add('hidden');
+    $('auth-screen').classList.remove('hidden');
+    $('auth-loading').classList.add('hidden');
+    $('setup-form').classList.toggle('hidden', mode !== 'setup');
+    $('login-form').classList.toggle('hidden', mode !== 'login');
+    $('auth-retry-wrap').classList.toggle('hidden', mode !== 'error');
+    const errEl = $('auth-error');
+    if (errMsg) {
+      $('auth-error-text').textContent = errMsg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.classList.add('hidden');
+    }
+  }
+
+  function showAppShell() {
+    $('auth-screen').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+    setOnlineState();
+    updateCacheInfo();
+  }
+
+  async function bootstrapAuth() {
+    $('auth-loading').classList.remove('hidden');
+    $('setup-form').classList.add('hidden');
+    $('login-form').classList.add('hidden');
+    $('auth-retry-wrap').classList.add('hidden');
+    $('auth-error').classList.add('hidden');
+
+    state.token = localStorage.getItem(STORAGE_TOKEN) || '';
+
+    // Fast offline recovery if already signed in and cache exists
+    if (!navigator.onLine && state.token) {
+      const hasCache = loadCache();
+      showAppShell();
+      renderOrdersAll();
+      if (!hasCache) {
+        showOrdersError('You are offline and no cached orders are stored yet.');
+      }
+      return;
+    }
+
+    try {
+      if (state.token) {
+        const verify = await apiPost('adminVerify', { token: state.token });
+        if (verify && verify.ok) {
+          loadCache();
+          showAppShell();
+          if (state.orders.length) renderOrdersAll();
+          await fetchOrders();
+          return;
+        }
+        if (verify && verify.configured === false) {
+          clearSession();
+          showAuthScreen('setup');
+          return;
+        }
+        clearSession();
+        showAuthScreen('login', verify && verify.error ? verify.error : 'Please sign in again.');
+        return;
+      }
+
+      const status = await apiPost('adminStatus');
+      if (!status || !status.ok) {
+        throw new Error((status && status.error) || 'Could not reach RoboStore server.');
+      }
+      state.version = status.version || state.version;
+      showAuthScreen(status.configured ? 'login' : 'setup');
+    } catch (err) {
+      showAuthScreen('error', err.message || 'Could not connect to server.');
+    }
+  }
+
+  function clearSession() {
+    state.token = '';
+    localStorage.removeItem(STORAGE_TOKEN);
+  }
+
+  async function handleSetupSubmit(e) {
+    e.preventDefault();
+    const pin = $('setup-pin').value.trim();
+    const confirm = $('setup-pin-confirm').value.trim();
+    const errEl = $('auth-error');
+    errEl.classList.add('hidden');
+
+    if (pin.length < 6) {
+      $('auth-error-text').textContent = 'Passcode must be at least 6 characters long.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    if (pin !== confirm) {
+      $('auth-error-text').textContent = 'Passcodes do not match.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('setup-submit-btn');
+    btn.disabled = true;
+    btn.textContent = 'Setting up...';
+    try {
+      const res = await apiPost('adminSetup', { pin });
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || 'Could not set passcode.');
+      }
+      state.token = res.token;
+      localStorage.setItem(STORAGE_TOKEN, state.token);
+      $('setup-pin').value = '';
+      $('setup-pin-confirm').value = '';
+      showAppShell();
+      showToast('Admin passcode created');
+      await fetchOrders();
+    } catch (err) {
+      $('auth-error-text').textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Create passcode and open dashboard';
+    }
+  }
+
+  async function handleLoginSubmit(e) {
+    e.preventDefault();
+    const pin = $('login-pin').value.trim();
+    const errEl = $('auth-error');
+    errEl.classList.add('hidden');
+    if (!pin) return;
+
+    const btn = $('login-submit-btn');
+    btn.disabled = true;
+    btn.textContent = 'Signing in...';
+    try {
+      const res = await apiPost('adminLogin', { pin });
+      if (!res || !res.ok) {
+        if (res && res.configured === false) {
+          showAuthScreen('setup');
+          return;
+        }
+        throw new Error((res && res.error) || 'Incorrect passcode.');
+      }
+      state.token = res.token;
+      localStorage.setItem(STORAGE_TOKEN, state.token);
+      $('login-pin').value = '';
+      loadCache();
+      showAppShell();
+      if (state.orders.length) renderOrdersAll();
+      await fetchOrders();
+    } catch (err) {
+      $('auth-error-text').textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Sign in';
+    }
+  }
+
+  async function handleLogout() {
+    const oldToken = state.token;
+    clearSession();
+    state.selectedOrderRef = '';
+    $('orders-layout').classList.remove('has-selection');
+    showAuthScreen('login');
+    showToast('Signed out');
+    if (oldToken && navigator.onLine) {
+      apiPost('adminLogout', { token: oldToken }).catch(() => {});
+    }
+  }
+
+  async function handleChangePin(e) {
+    e.preventDefault();
+    const cur = $('cur-pin').value.trim();
+    const next = $('new-pin').value.trim();
+    const confirm = $('new-pin-confirm').value.trim();
+    const msg = $('pin-msg');
+    msg.className = 'alert hidden';
+
+    if (next.length < 6) {
+      msg.textContent = 'New passcode must be at least 6 characters long.';
+      msg.className = 'alert alert-error';
+      return;
+    }
+    if (next !== confirm) {
+      msg.textContent = 'New passcodes do not match.';
+      msg.className = 'alert alert-error';
+      return;
+    }
+
+    const btn = $('change-pin-btn');
+    btn.disabled = true;
+    btn.textContent = 'Updating...';
+    try {
+      const res = await apiPost('adminChangePin', { currentPin: cur, newPin: next });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not update passcode.');
+      }
+      if (res.token) {
+        state.token = res.token;
+        localStorage.setItem(STORAGE_TOKEN, state.token);
+      }
+      $('change-pin-form').reset();
+      msg.textContent = 'Passcode updated. Other devices were signed out.';
+      msg.className = 'alert alert-info';
+      showToast('Passcode updated');
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = 'alert alert-error';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Update passcode';
+    }
+  }
+
+  function handleUnauthorized(msg) {
+    clearSession();
+    showAuthScreen('login', msg || 'Session expired. Please sign in again.');
+  }
+
+  // --- Orders Data ---
+  async function fetchOrders(showFeedback = false) {
+    const refreshBtn = $('refresh-btn');
+    refreshBtn.disabled = true;
+    const isInitial = state.orders.length === 0;
+    if (isInitial) {
+      $('orders-loading').classList.remove('hidden');
+      $('orders-error').classList.add('hidden');
+      $('orders-empty').classList.add('hidden');
+      $('orders-table-wrap').classList.add('hidden');
+      $('orders-mobile-list').classList.add('hidden');
+    }
+
+    try {
+      const res = await apiPost('adminGetOrders');
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) {
+          handleUnauthorized(res.error);
+          return;
+        }
+        throw new Error((res && res.error) || 'Failed to fetch orders.');
+      }
+
+      state.orders = Array.isArray(res.orders) ? res.orders : [];
+      state.statuses = Array.isArray(res.statuses) && res.statuses.length ? res.statuses : DEFAULT_STATUSES.slice();
+      state.summary = res.summary || null;
+      state.fetchedAt = res.fetchedAt || new Date().toISOString();
+      state.version = res.version || state.version;
+
+      // Clear stale selection if deleted elsewhere
+      if (state.selectedOrderRef && !state.orders.some(o => o.orderRef === state.selectedOrderRef)) {
+        state.selectedOrderRef = '';
+        $('orders-layout').classList.remove('has-selection');
+      }
+
+      saveCache();
+      renderOrdersAll();
+      if (showFeedback) showToast('Orders refreshed');
+    } catch (err) {
+      if (isInitial) {
+        showOrdersError(err.message || 'Check your connection and retry.');
+      } else {
+        showToast('Refresh failed: ' + err.message);
+      }
+    } finally {
+      $('orders-loading').classList.add('hidden');
+      refreshBtn.disabled = false;
+    }
+  }
+
+  function showOrdersError(message) {
+    $('orders-loading').classList.add('hidden');
+    $('orders-empty').classList.add('hidden');
+    $('orders-table-wrap').classList.add('hidden');
+    $('orders-mobile-list').classList.add('hidden');
+    $('orders-error-text').textContent = message;
+    $('orders-error').classList.remove('hidden');
+  }
+
+  function computeSummaryFallback() {
+    const counts = {};
+    let paidRev = 0;
+    let awaiting = 0;
+    let completed = 0;
+    let inProg = 0;
+    state.orders.forEach((o) => {
+      counts[o.paymentStatus] = (counts[o.paymentStatus] || 0) + 1;
+      if (['Paid', 'Verified', 'Processing', 'Shipped', 'Completed'].includes(o.paymentStatus)) {
+        paidRev += Number(o.totalFee) || 0;
+      }
+      if (o.paymentStatus === 'Paid') awaiting++;
+      if (o.paymentStatus === 'Completed') completed++;
+      if (['Verified', 'Processing', 'Shipped'].includes(o.paymentStatus)) inProg++;
+    });
+    return {
+      totalOrders: state.orders.length,
+      todayOrders: 0,
+      awaitingVerification: awaiting,
+      pendingPayment: counts['Pending Payment'] || 0,
+      paidRevenue: paidRev,
+      todayRevenue: 0,
+      completed,
+      processing: inProg,
+      productCount: state.catalog ? state.catalog.products.length : 0,
+      statusCounts: counts
+    };
+  }
+
+  function getFilteredOrders() {
+    const q = state.searchQuery.trim().toLowerCase();
+    return state.orders.filter((o) => {
+      if (state.filterStatus !== 'All' && o.paymentStatus !== state.filterStatus) {
+        return false;
+      }
+      if (!q) return true;
+      return [o.orderRef, o.name, o.contact, o.address, o.items, o.paymentStatus, o.adminNotes]
+        .some((field) => String(field || '').toLowerCase().includes(q));
+    });
+  }
+
+  function renderOrdersAll() {
+    const s = state.summary || computeSummaryFallback();
+    $('sum-total-orders').textContent = String(s.totalOrders || 0);
+    $('sum-today-orders').textContent = `${s.todayOrders || 0} today`;
+    $('sum-awaiting').textContent = String(s.awaitingVerification || 0);
+    $('sum-pending').textContent = `${s.pendingPayment || 0} pending payment`;
+    $('sum-paid-rev').textContent = formatCurrency(s.paidRevenue || 0);
+    $('sum-today-rev').textContent = `${formatCurrency(s.todayRevenue || 0)} today`;
+    $('sum-completed').textContent = String(s.completed || 0);
+    $('sum-in-progress').textContent = `${s.processing || 0} in progress`;
+
+    $('nav-orders-count').textContent = String(s.totalOrders || 0);
+    if (typeof s.productCount === 'number') {
+      $('nav-catalog-count').textContent = String(s.productCount);
+    }
+    $('sync-meta').textContent = state.fetchedAt ? `Synced ${formatDateShort(state.fetchedAt)}` : 'Not synced yet';
+
+    renderStatusChips(s.statusCounts || {});
+    renderOrdersList();
+    renderOrderDetail();
+  }
+
+  function renderStatusChips(statusCounts) {
+    const chips = ['All'].concat(state.statuses.filter((st) => st === 'Pending Payment' || st === 'Paid' || st === 'Verified' || st === 'Processing' || st === 'Shipped' || st === 'Completed' || (statusCounts[st] || 0) > 0));
+    const html = chips.map((st) => {
+      const count = st === 'All' ? state.orders.length : (statusCounts[st] || 0);
+      const active = state.filterStatus === st ? 'active' : '';
+      return `<button type="button" class="chip ${active}" role="tab" aria-selected="${state.filterStatus === st}" data-status="${escapeHtml(st)}"><span>${escapeHtml(st)}</span><span class="chip-count">${count}</span></button>`;
+    }).join('');
+    $('status-chips').innerHTML = html;
+  }
+
+  function renderOrdersList() {
+    $('orders-error').classList.add('hidden');
+    const filtered = getFilteredOrders();
+    const tbody = $('orders-tbody');
+    const mobileList = $('orders-mobile-list');
+
+    if (filtered.length === 0) {
+      $('orders-table-wrap').classList.add('hidden');
+      mobileList.classList.add('hidden');
+      const hasFilters = state.filterStatus !== 'All' || state.searchQuery.trim() !== '';
+      $('orders-empty-title').textContent = hasFilters ? 'No matching orders' : 'No orders yet';
+      $('orders-empty-text').textContent = hasFilters
+        ? 'Try a different search term or reset your status filter.'
+        : 'When customers place orders on RoboStore, they will appear here.';
+      $('orders-clear-filter-btn').classList.toggle('hidden', !hasFilters);
+      $('orders-empty').classList.remove('hidden');
+      return;
+    }
+
+    $('orders-empty').classList.add('hidden');
+    $('orders-table-wrap').classList.remove('hidden');
+    mobileList.classList.remove('hidden');
+
+    tbody.innerHTML = filtered.map((o) => {
+      const selected = o.orderRef === state.selectedOrderRef ? 'selected' : '';
+      const receiptFlag = o.screenshotUrl
+        ? `<span class="order-receipt-flag"><svg class="icon icon-sm" style="width:12px;height:12px;" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Receipt attached</span>`
+        : '';
+      return `
+        <tr class="order-row ${selected}" data-ref="${escapeHtml(o.orderRef)}">
+          <td>
+            <span class="order-ref-cell">${escapeHtml(o.orderRef || '—')}</span>
+            <span class="order-date-sub">${escapeHtml(formatDateShort(o.timestamp))}</span>
+          </td>
+          <td>
+            <div class="order-customer-name">${escapeHtml(o.name || 'Unnamed customer')}</div>
+            <span class="order-items-preview">${escapeHtml(o.items || 'No items listed')}</span>
+            ${receiptFlag}
+          </td>
+          <td>
+            <span class="badge ${getBadgeClass(o.paymentStatus)}"><span class="badge-dot"></span>${escapeHtml(o.paymentStatus)}</span>
+          </td>
+          <td class="num">
+            <span class="order-amount">${escapeHtml(formatCurrency(o.totalFee))}</span>
+          </td>
+        </tr>`;
+    }).join('');
+
+    mobileList.innerHTML = filtered.map((o) => {
+      const selected = o.orderRef === state.selectedOrderRef ? 'selected' : '';
+      return `
+        <button type="button" class="order-card-row ${selected}" data-ref="${escapeHtml(o.orderRef)}">
+          <div class="order-card-top">
+            <span class="order-ref-cell">${escapeHtml(o.orderRef || '—')}</span>
+            <span class="badge ${getBadgeClass(o.paymentStatus)}"><span class="badge-dot"></span>${escapeHtml(o.paymentStatus)}</span>
+          </div>
+          <div class="order-card-mid">
+            <span class="order-customer-name">${escapeHtml(o.name || 'Unnamed customer')}</span>
+            <span class="order-amount">${escapeHtml(formatCurrency(o.totalFee))}</span>
+          </div>
+          <div class="order-card-bottom">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(o.items || 'No items listed')}</span>
+            <span class="tabular" style="flex-shrink:0;">${escapeHtml(formatDateShort(o.timestamp))}</span>
+          </div>
+        </button>`;
+    }).join('');
+  }
+
+  function selectOrder(orderRef) {
+    state.selectedOrderRef = orderRef;
+    $('orders-layout').classList.add('has-selection');
+    renderOrdersList();
+    renderOrderDetail();
+    const order = state.orders.find((o) => o.orderRef === orderRef);
+    if (order && (order.screenshotFileId || order.screenshotUrl) && !state.receiptCache.has(orderRef) && navigator.onLine) {
+      loadReceipt(order);
+    }
+  }
+
+  function closeOrderDetail() {
+    state.selectedOrderRef = '';
+    $('orders-layout').classList.remove('has-selection');
+    renderOrdersList();
+    renderOrderDetail();
+  }
+
+  function renderOrderDetail() {
+    const emptyEl = $('detail-empty');
+    const contentEl = $('detail-content');
+    const order = state.orders.find((o) => o.orderRef === state.selectedOrderRef);
+
+    if (!order) {
+      emptyEl.classList.remove('hidden');
+      contentEl.classList.add('hidden');
+      contentEl.innerHTML = '';
+      return;
+    }
+
+    emptyEl.classList.add('hidden');
+    contentEl.classList.remove('hidden');
+
+    const items = Array.isArray(order.parsedItems) && order.parsedItems.length
+      ? order.parsedItems
+      : (order.items ? [{ name: order.items, qty: 1 }] : []);
+
+    const itemsHtml = items.map((it) => `
+      <li>
+        <span>${escapeHtml(it.name)}</span>
+        <span class="item-qty">x${escapeHtml(it.qty)}</span>
+      </li>`).join('');
+
+    const statusOptions = state.statuses.map((st) => `
+      <option value="${escapeHtml(st)}" ${st === order.paymentStatus ? 'selected' : ''}>${escapeHtml(st)}</option>`).join('');
+
+    const safeDriveUrl = safeUrl(order.screenshotUrl);
+    const receiptState = state.receiptCache.get(order.orderRef);
+    let receiptInner = '';
+    if (!order.screenshotUrl) {
+      receiptInner = `<div class="receipt-placeholder">No payment screenshot uploaded yet.</div>`;
+    } else if (receiptState && receiptState.loading) {
+      receiptInner = `<div class="receipt-placeholder" style="display:flex;align-items:center;gap:8px;"><span class="spinner"></span><span>Loading receipt from Drive...</span></div>`;
+    } else if (receiptState && receiptState.dataUrl) {
+      receiptInner = `<img src="${safeUrl(receiptState.dataUrl)}" alt="Payment receipt for ${escapeHtml(order.orderRef)}" class="receipt-img" id="detail-receipt-img">`;
+    } else if (receiptState && receiptState.tooLarge) {
+      receiptInner = `<div class="receipt-placeholder">Receipt is large (${escapeHtml(formatBytes(receiptState.size))}). Open directly in Google Drive to view full quality.</div>`;
+    } else if (receiptState && receiptState.error) {
+      receiptInner = `<div class="receipt-placeholder">${escapeHtml(receiptState.error)}</div>`;
+    } else if (!navigator.onLine) {
+      receiptInner = `<div class="receipt-placeholder">Offline — reconnect to load this receipt preview.</div>`;
+    } else {
+      receiptInner = `<div class="receipt-placeholder">Click "Load preview" to fetch this receipt from Drive.</div>`;
+    }
+
+    const receiptActions = order.screenshotUrl ? `
+      <div class="receipt-actions">
+        <button id="btn-load-receipt" type="button" class="btn btn-sm">${receiptState && receiptState.dataUrl ? 'Reload preview' : 'Load preview'}</button>
+        ${safeDriveUrl ? `<a href="${escapeHtml(safeDriveUrl)}" target="_blank" rel="noopener" class="btn btn-sm">Open in Drive</a>` : ''}
+      </div>` : '';
+
+    contentEl.innerHTML = `
+      <div class="detail-back-bar">
+        <button id="detail-back-btn" type="button" class="btn btn-ghost btn-sm">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          <span>Back to orders</span>
+        </button>
+      </div>
+
+      <div class="detail-header">
+        <div>
+          <h2 class="detail-ref">${escapeHtml(order.orderRef || 'No reference')}</h2>
+          <p class="detail-time">Placed ${escapeHtml(formatDateFull(order.timestamp))}${order.updatedAt ? ' — updated ' + escapeHtml(formatDateShort(order.updatedAt)) : ''}</p>
+        </div>
+        <button id="btn-copy-ref" type="button" class="btn btn-sm" title="Copy order reference">Copy ref</button>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-head">
+          <h3 class="detail-section-title">Customer and delivery</h3>
+        </div>
+        <div class="kv-list">
+          <div class="kv-row">
+            <div>
+              <div class="kv-label">Name</div>
+              <div class="kv-val" style="font-weight:600;">${escapeHtml(order.name || '—')}</div>
+            </div>
+          </div>
+          <div class="kv-row">
+            <div>
+              <div class="kv-label">Contact number</div>
+              <div class="kv-val mono">${escapeHtml(order.contact || '—')}</div>
+            </div>
+            ${order.contact ? `<button id="btn-copy-contact" type="button" class="btn btn-sm">Copy</button>` : ''}
+          </div>
+          <div class="kv-row">
+            <div>
+              <div class="kv-label">Delivery address</div>
+              <div class="kv-val">${escapeHtml(order.address || '—')}</div>
+            </div>
+            ${order.address ? `<button id="btn-copy-address" type="button" class="btn btn-sm">Copy</button>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-head">
+          <h3 class="detail-section-title">Items ordered</h3>
+          <span class="badge ${getBadgeClass(order.paymentStatus)}"><span class="badge-dot"></span>${escapeHtml(order.paymentStatus)}</span>
+        </div>
+        <ul class="items-list">${itemsHtml || '<li><span>No items recorded</span></li>'}</ul>
+        <div class="total-row">
+          <span>Total fee</span>
+          <span>${escapeHtml(formatCurrency(order.totalFee))}</span>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-head">
+          <h3 class="detail-section-title">Payment receipt</h3>
+        </div>
+        <div class="receipt-box">${receiptInner}</div>
+        ${receiptActions}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-head">
+          <h3 class="detail-section-title">Status and notes</h3>
+        </div>
+        <form id="order-update-form" class="status-controls">
+          <div class="field">
+            <label for="detail-status-select">Fulfillment status</label>
+            <select id="detail-status-select" class="select">${statusOptions}</select>
+          </div>
+          <div class="field">
+            <label for="detail-notes">Internal notes</label>
+            <textarea id="detail-notes" class="textarea" placeholder="Tracking number, pickup time, or verification note...">${escapeHtml(order.adminNotes || '')}</textarea>
+          </div>
+          <button id="btn-save-order" type="submit" class="btn btn-primary btn-full">Save changes</button>
+        </form>
+      </div>
+
+      <div class="danger-zone">
+        <span>Hold 1.5s to remove this order from the sheet.</span>
+        <button id="btn-delete-order" type="button" class="btn btn-danger-outline btn-sm">
+          <span class="hold-progress" aria-hidden="true"></span>
+          <span>Hold to delete</span>
+        </button>
+      </div>
+    `;
+
+    // Bind detail events
+    const backBtn = $('detail-back-btn');
+    if (backBtn) backBtn.addEventListener('click', closeOrderDetail);
+    $('btn-copy-ref').addEventListener('click', () => copyText(order.orderRef, 'Order reference'));
+    const copyContact = $('btn-copy-contact');
+    if (copyContact) copyContact.addEventListener('click', () => copyText(order.contact, 'Contact number'));
+    const copyAddr = $('btn-copy-address');
+    if (copyAddr) copyAddr.addEventListener('click', () => copyText(order.address, 'Address'));
+
+    const loadRecBtn = $('btn-load-receipt');
+    if (loadRecBtn) loadRecBtn.addEventListener('click', () => loadReceipt(order, true));
+
+    const recImg = $('detail-receipt-img');
+    if (recImg) {
+      recImg.addEventListener('click', () => openReceiptModal(order, receiptState));
+    }
+
+    $('order-update-form').addEventListener('submit', (e) => handleSaveOrder(e, order));
+    bindHoldToDelete($('btn-delete-order'), order);
+  }
+
+  async function loadReceipt(order, force = false) {
+    if (!force && state.receiptCache.has(order.orderRef) && state.receiptCache.get(order.orderRef).dataUrl) {
+      return;
+    }
+    state.receiptCache.set(order.orderRef, { loading: true });
+    if (state.selectedOrderRef === order.orderRef) renderOrderDetail();
+
+    try {
+      const res = await apiPost('adminGetScreenshot', {
+        orderRef: order.orderRef,
+        fileId: order.screenshotFileId || ''
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        state.receiptCache.set(order.orderRef, { error: (res && res.error) || 'Could not load receipt.' });
+      } else {
+        state.receiptCache.set(order.orderRef, {
+          dataUrl: res.dataUrl || '',
+          fileUrl: res.fileUrl || order.screenshotUrl,
+          fileName: res.fileName || '',
+          tooLarge: Boolean(res.tooLarge),
+          size: res.size || 0
+        });
+      }
+    } catch (err) {
+      state.receiptCache.set(order.orderRef, { error: 'Could not load receipt: ' + err.message });
+    }
+    if (state.selectedOrderRef === order.orderRef) renderOrderDetail();
+  }
+
+  function openReceiptModal(order, receiptState) {
+    if (!receiptState || !receiptState.dataUrl) return;
+    $('receipt-modal-title').textContent = order.orderRef || 'Payment receipt';
+    $('receipt-modal-img').src = safeUrl(receiptState.dataUrl);
+    const link = $('receipt-modal-drive-link');
+    const url = safeUrl(receiptState.fileUrl || order.screenshotUrl);
+    if (url) {
+      link.href = url;
+      link.classList.remove('hidden');
+    } else {
+      link.classList.add('hidden');
+    }
+    $('receipt-modal').classList.remove('hidden');
+  }
+
+  async function handleSaveOrder(e, order) {
+    e.preventDefault();
+    const newStatus = $('detail-status-select').value;
+    const adminNotes = $('detail-notes').value.trim();
+    const btn = $('btn-save-order');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+
+    try {
+      const res = await apiPost('adminUpdateOrderStatus', {
+        orderRef: order.orderRef,
+        status: newStatus,
+        adminNotes
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not save order.');
+      }
+
+      order.paymentStatus = res.paymentStatus || newStatus;
+      order.adminNotes = res.adminNotes !== undefined ? res.adminNotes : adminNotes;
+      order.updatedAt = res.updatedAt || new Date().toISOString();
+      state.summary = null; // recompute immediately from updated local state
+      saveCache();
+      renderOrdersAll();
+      showToast('Order updated');
+    } catch (err) {
+      showToast('Save failed: ' + err.message);
+    } finally {
+      const saveBtn = $('btn-save-order');
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save changes';
+      }
+    }
+  }
+
+  function bindHoldToDelete(btn, order) {
+    if (!btn) return;
+    const startHold = (ev) => {
+      if (ev.button && ev.button !== 0) return;
+      clearTimeout(state.holdTimer);
+      btn.classList.add('holding');
+      state.holdTimer = setTimeout(async () => {
+        btn.classList.remove('holding');
+        btn.disabled = true;
+        try {
+          const res = await apiPost('adminDeleteOrder', { orderRef: order.orderRef });
+          if (!res || !res.ok) {
+            if (res && res.unauthorized) return handleUnauthorized(res.error);
+            throw new Error((res && res.error) || 'Could not delete order.');
+          }
+          state.orders = state.orders.filter((o) => o.orderRef !== order.orderRef);
+          state.receiptCache.delete(order.orderRef);
+          state.summary = null;
+          state.selectedOrderRef = '';
+          $('orders-layout').classList.remove('has-selection');
+          saveCache();
+          renderOrdersAll();
+          showToast('Order deleted');
+        } catch (err) {
+          btn.disabled = false;
+          showToast('Delete failed: ' + err.message);
+        }
+      }, 1500);
+    };
+    const cancelHold = () => {
+      clearTimeout(state.holdTimer);
+      btn.classList.remove('holding');
+    };
+    btn.addEventListener('pointerdown', startHold);
+    btn.addEventListener('pointerup', cancelHold);
+    btn.addEventListener('pointerleave', cancelHold);
+    btn.addEventListener('pointercancel', cancelHold);
+  }
+
+  // --- CSV Export ---
+  function csvCell(val) {
+    let s = String(val ?? '');
+    // Neutralize formula injection without mangling normal +63 phone numbers
+    if (/^[=@\t\r]/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+
+  function exportOrdersCsv() {
+    const rows = getFilteredOrders();
+    if (!rows.length) {
+      showToast('No orders to export');
+      return;
+    }
+    const headers = ['Timestamp', 'Order Ref', 'Customer Name', 'Contact', 'Address', 'Items', 'Total (PHP)', 'Status', 'Screenshot URL', 'Admin Notes', 'Updated At'];
+    const lines = [headers.map(csvCell).join(',')];
+    rows.forEach((o) => {
+      lines.push([
+        o.timestamp,
+        o.orderRef,
+        o.name,
+        o.contact,
+        o.address,
+        o.items,
+        Number(o.totalFee || 0).toFixed(2),
+        o.paymentStatus,
+        o.screenshotUrl,
+        o.adminNotes || '',
+        o.updatedAt || ''
+      ].map(csvCell).join(','));
+    });
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `robostore-orders-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${rows.length} order(s)`);
+  }
+
+  // --- Catalog Tab ---
+  async function loadCatalog() {
+    if (state.catalog) {
+      renderCatalog();
+      return;
+    }
+    $('catalog-loading').classList.remove('hidden');
+    $('catalog-error').classList.add('hidden');
+    try {
+      const res = await apiPost('adminGetCatalog');
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not load catalog.');
+      }
+      state.catalog = {
+        products: (res.products || []).sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''))),
+        featuredProducts: res.featuredProducts || [],
+        sellerInfo: res.sellerInfo || {}
+      };
+      $('nav-catalog-count').textContent = String(state.catalog.products.length);
+      renderCatalog();
+    } catch (err) {
+      $('catalog-error-text').textContent = err.message;
+      $('catalog-error').classList.remove('hidden');
+    } finally {
+      $('catalog-loading').classList.add('hidden');
+    }
+  }
+
+  function renderCatalog() {
+    if (!state.catalog) return;
+    const q = state.catalogSearch.trim().toLowerCase();
+    const list = state.catalog.products.filter((p) => {
+      if (!q) return true;
+      return String(p.name || '').toLowerCase().includes(q) || String(p.id || '').toLowerCase().includes(q);
+    });
+    $('catalog-meta').textContent = `${list.length} of ${state.catalog.products.length} products (edit in Google Sheet)`;
+    $('catalog-tbody').innerHTML = list.map((p) => {
+      const img = safeUrl(p.imageUrl);
+      const thumb = img
+        ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
+        : `<div class="prod-thumb" aria-hidden="true"></div>`;
+      return `
+        <tr>
+          <td>
+            <div class="prod-cell">
+              ${thumb}
+              <div style="min-width:0;">
+                <div style="font-weight:600;color:var(--ink);">${escapeHtml(p.name || 'Untitled')}</div>
+                <div style="font-size:12px;color:var(--ink-muted);max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
+              </div>
+            </div>
+          </td>
+          <td class="hide-sm mono" style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(p.id)}</td>
+          <td class="num tabular" style="font-weight:600;white-space:nowrap;text-align:right;">${escapeHtml(formatCurrency(p.price))}</td>
+        </tr>`;
+    }).join('');
+
+    const fp = state.catalog.featuredProducts || [];
+    const fpPanel = $('featured-panel');
+    if (fp.length) {
+      fpPanel.classList.remove('hidden');
+      $('featured-list').innerHTML = fp.map((f) => {
+        const discount = f.isDiscountActive
+          ? (String(f.discountType).toLowerCase() === 'percentage' ? `${f.discountValue}% off` : `${formatCurrency(f.discountValue)} off`)
+          : 'No active discount';
+        return `
+          <div style="padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+            <div style="font-weight:600;">${escapeHtml(f.title)}</div>
+            <div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(discount)}${f.expirationTime ? ' — expires ' + escapeHtml(formatDateFull(f.expirationTime)) : ''}</div>
+          </div>`;
+      }).join('');
+    } else {
+      fpPanel.classList.add('hidden');
+    }
+  }
+
+  // --- Tabs ---
+  function switchTab(tab) {
+    state.activeTab = tab;
+    const titles = { orders: 'Orders', catalog: 'Catalog', settings: 'Settings' };
+    $('topbar-title').textContent = titles[tab] || 'Orders';
+    $('view-orders').classList.toggle('hidden', tab !== 'orders');
+    $('view-catalog').classList.toggle('hidden', tab !== 'catalog');
+    $('view-settings').classList.toggle('hidden', tab !== 'settings');
+    $('export-csv-btn').classList.toggle('hidden', tab !== 'orders');
+    $('refresh-btn').classList.toggle('hidden', tab !== 'orders' && tab !== 'catalog');
+
+    document.querySelectorAll('[data-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tab);
+    });
+
+    if (tab === 'catalog') loadCatalog();
+    if (tab === 'settings') updateCacheInfo();
+  }
+
+  // --- Install Prompt ---
+  function updateInstallButtons() {
+    const show = Boolean(state.deferredInstall);
+    ['install-btn-auth', 'install-btn-rail', 'install-btn-settings'].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.toggle('hidden', !show);
+    });
+  }
+
+  async function triggerInstall() {
+    if (!state.deferredInstall) return;
+    state.deferredInstall.prompt();
+    try {
+      const choice = await state.deferredInstall.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        showToast('RoboStore Admin installed');
+      }
+    } catch (_) {}
+    state.deferredInstall = null;
+    updateInstallButtons();
+  }
+
+  // --- Events ---
+  function bindEvents() {
+    $('setup-form').addEventListener('submit', handleSetupSubmit);
+    $('login-form').addEventListener('submit', handleLoginSubmit);
+    $('auth-retry-btn').addEventListener('click', bootstrapAuth);
+    $('logout-btn-rail').addEventListener('click', handleLogout);
+    $('logout-btn-settings').addEventListener('click', handleLogout);
+    $('change-pin-form').addEventListener('submit', handleChangePin);
+
+    $('refresh-btn').addEventListener('click', () => {
+      if (state.activeTab === 'catalog') {
+        state.catalog = null;
+        loadCatalog();
+      } else {
+        fetchOrders(true);
+      }
+    });
+    $('orders-retry-btn').addEventListener('click', () => fetchOrders(false));
+    $('export-csv-btn').addEventListener('click', exportOrdersCsv);
+    $('clear-cache-btn').addEventListener('click', () => {
+      localStorage.removeItem(STORAGE_ORDERS_CACHE);
+      state.receiptCache.clear();
+      updateCacheInfo();
+      showToast('Local cache cleared');
+    });
+
+    $('order-search').addEventListener('input', (e) => {
+      state.searchQuery = e.target.value;
+      renderOrdersList();
+    });
+
+    $('catalog-search').addEventListener('input', (e) => {
+      state.catalogSearch = e.target.value;
+      renderCatalog();
+    });
+
+    $('status-chips').addEventListener('click', (e) => {
+      const chip = e.target.closest('.chip');
+      if (!chip) return;
+      state.filterStatus = chip.dataset.status || 'All';
+      renderStatusChips((state.summary || computeSummaryFallback()).statusCounts || {});
+      renderOrdersList();
+    });
+
+    $('orders-clear-filter-btn').addEventListener('click', () => {
+      state.filterStatus = 'All';
+      state.searchQuery = '';
+      $('order-search').value = '';
+      renderOrdersAll();
+    });
+
+    $('orders-tbody').addEventListener('click', (e) => {
+      const row = e.target.closest('.order-row');
+      if (row && row.dataset.ref) selectOrder(row.dataset.ref);
+    });
+
+    $('orders-mobile-list').addEventListener('click', (e) => {
+      const row = e.target.closest('.order-card-row');
+      if (row && row.dataset.ref) selectOrder(row.dataset.ref);
+    });
+
+    document.querySelectorAll('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    document.querySelectorAll('[data-close]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = $(btn.dataset.close);
+        if (target) target.classList.add('hidden');
+      });
+    });
+
+    $('receipt-modal').addEventListener('click', (e) => {
+      if (e.target === $('receipt-modal')) $('receipt-modal').classList.add('hidden');
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        $('receipt-modal').classList.add('hidden');
+      }
+    });
+
+    ['install-btn-auth', 'install-btn-rail', 'install-btn-settings'].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener('click', triggerInstall);
+    });
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      state.deferredInstall = e;
+      updateInstallButtons();
+    });
+
+    window.addEventListener('appinstalled', () => {
+      state.deferredInstall = null;
+      updateInstallButtons();
+    });
+
+    window.addEventListener('online', () => {
+      setOnlineState();
+      if (state.token) fetchOrders(false);
+    });
+    window.addEventListener('offline', setOnlineState);
+  }
+
+  // --- Register Service Worker ---
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+    });
+  }
+
+  bindEvents();
+  bootstrapAuth();
+})();
