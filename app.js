@@ -877,6 +877,7 @@
           <span>Total fee</span>
           <span>${escapeHtml(formatCurrency(order.totalFee))}</span>
         </div>
+        ${items.length ? `<div style="margin-top:10px;display:flex;justify-content:flex-end;"><button id="btn-copy-items" type="button" class="btn btn-sm">Copy items</button></div>` : ''}
       </div>
 
       <div class="detail-section">
@@ -925,6 +926,14 @@
     if (copyContact) copyContact.addEventListener('click', () => copyText(order.contact, 'Contact number'));
     const copyAddr = $('btn-copy-address');
     if (copyAddr) copyAddr.addEventListener('click', () => copyText(order.address, 'Address'));
+
+    const copyItemsBtn = $('btn-copy-items');
+    if (copyItemsBtn) {
+      copyItemsBtn.addEventListener('click', () => {
+        const lines = items.map((it) => `${String(it.name || '').trim()} x${it.qty}`).filter(Boolean).join('\n');
+        copyText(lines, 'Items list');
+      });
+    }
 
     const quickVerify = $('btn-quick-verify');
     if (quickVerify) {
