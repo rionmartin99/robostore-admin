@@ -1019,8 +1019,11 @@
         || String(p.description || '').toLowerCase().includes(q);
     });
     $('catalog-meta').textContent = `${list.length} of ${state.catalog.products.length} products`;
+    const mobileList = $('catalog-mobile-list');
     if (list.length === 0) {
-      $('catalog-tbody').innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--ink-muted);padding:28px 14px;">${q ? 'No matching products.' : 'No products yet. Click "Add product" to create one.'}</td></tr>`;
+      const emptyMsg = q ? 'No matching products.' : 'No products yet. Click "Add product" to create one.';
+      $('catalog-tbody').innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--ink-muted);padding:28px 14px;">${emptyMsg}</td></tr>`;
+      mobileList.innerHTML = `<div style="text-align:center;color:var(--ink-muted);padding:28px 14px;">${emptyMsg}</div>`;
     } else {
       $('catalog-tbody').innerHTML = list.map((p) => {
         const img = safeUrl(p.imageUrl);
@@ -1044,6 +1047,26 @@
               <button type="button" class="btn btn-sm edit-prod-btn" data-prod-id="${escapeHtml(p.id)}">Edit</button>
             </td>
           </tr>`;
+      }).join('');
+
+      mobileList.innerHTML = list.map((p) => {
+        const img = safeUrl(p.imageUrl);
+        const thumb = img
+          ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
+          : `<div class="prod-thumb" aria-hidden="true"></div>`;
+        return `
+          <button type="button" class="catalog-mobile-row" data-prod-id="${escapeHtml(p.id)}">
+            ${thumb}
+            <div class="catalog-mobile-body">
+              <div class="catalog-mobile-name">${escapeHtml(p.name || 'Untitled')}</div>
+              ${p.description ? `<div class="catalog-mobile-desc">${escapeHtml(p.description)}</div>` : ''}
+              <div class="catalog-mobile-meta">
+                <span class="catalog-mobile-price">${escapeHtml(formatCurrency(p.price))}</span>
+                <span class="catalog-mobile-id">${escapeHtml(p.id)}</span>
+              </div>
+            </div>
+            <svg class="icon icon-sm" style="color:var(--ink-muted);" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>`;
       }).join('');
     }
 
@@ -1382,6 +1405,12 @@
       $('prod-img-preview').src = './icons/logo.webp';
     });
     $('catalog-tbody').addEventListener('click', (e) => {
+      const target = e.target.closest('[data-prod-id]');
+      if (!target || !state.catalog) return;
+      const prod = state.catalog.products.find((p) => p.id === target.dataset.prodId);
+      if (prod) openProductModal(prod);
+    });
+    $('catalog-mobile-list').addEventListener('click', (e) => {
       const target = e.target.closest('[data-prod-id]');
       if (!target || !state.catalog) return;
       const prod = state.catalog.products.find((p) => p.id === target.dataset.prodId);

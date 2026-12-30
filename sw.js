@@ -1,4 +1,4 @@
-const CACHE_NAME = 'robostore-admin-v2';
+const CACHE_NAME = 'robostore-admin-v3';
 const APP_SHELL = [
   './',
   './index.html',
