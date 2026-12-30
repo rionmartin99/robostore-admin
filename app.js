@@ -4,6 +4,7 @@
   const API_URL = 'https://script.google.com/macros/s/AKfycbxBeaJ7cqXLvgnADdU9gPD2CHPajrjCsSvBVaexAmw2gKe4EceeorekBeZ0clYBaK2V/exec';
   const STORAGE_TOKEN = 'robostore_admin_token_v1';
   const STORAGE_ORDERS_CACHE = 'robostore_admin_orders_cache_v1';
+  const STORAGE_AUTO_REFRESH = 'robostore_admin_auto_refresh_v1';
   const DEFAULT_STATUSES = [
     'Pending Payment',
     'Paid',
@@ -22,8 +23,10 @@
     orders: [],
     statuses: DEFAULT_STATUSES.slice(),
     summary: null,
+    topItems: [],
     fetchedAt: '',
     filterStatus: 'All',
+    filterPeriod: 'all',
     searchQuery: '',
     selectedOrderRef: '',
     receiptCache: new Map(), // orderRef -> { dataUrl, fileUrl, fileName, tooLarge, size, error }
@@ -33,6 +36,9 @@
     uploadingImage: false,
     editingFeatured: null, // { rowNumber, originalTitle, items: [{id, qty}] }
     uploadingFpImage: false,
+    uploadingQrImage: false,
+    autoRefresh: localStorage.getItem(STORAGE_AUTO_REFRESH) !== '0',
+    autoRefreshTimer: null,
     deferredInstall: null,
     isOffline: !navigator.onLine,
     holdTimer: null
@@ -150,6 +156,7 @@
         orders: state.orders,
         statuses: state.statuses,
         summary: state.summary,
+        topItems: state.topItems,
         fetchedAt: state.fetchedAt,
         version: state.version
       }));
@@ -166,6 +173,7 @@
         state.orders = d.orders;
         state.statuses = Array.isArray(d.statuses) && d.statuses.length ? d.statuses : DEFAULT_STATUSES.slice();
         state.summary = d.summary || null;
+        state.topItems = Array.isArray(d.topItems) ? d.topItems : [];
         state.fetchedAt = d.fetchedAt || '';
         state.version = d.version || state.version;
         return true;
@@ -238,6 +246,35 @@
     $('app-shell').classList.remove('hidden');
     setOnlineState();
     updateCacheInfo();
+    configureAutoRefresh();
+  }
+
+  function configureAutoRefresh() {
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
+    if (!state.autoRefresh || !state.token) return;
+    state.autoRefreshTimer = setInterval(async () => {
+      if (document.hidden || !navigator.onLine || !state.token) return;
+      const prevCount = state.orders.length;
+      const prevRefs = new Set(state.orders.map((o) => o.orderRef));
+      try {
+        const res = await apiPost('adminGetOrders');
+        if (!res || !res.ok || !Array.isArray(res.orders)) return;
+        const newOrders = res.orders.filter((o) => o.orderRef && !prevRefs.has(o.orderRef));
+        state.orders = res.orders;
+        state.statuses = Array.isArray(res.statuses) && res.statuses.length ? res.statuses : state.statuses;
+        state.summary = res.summary || null;
+        state.topItems = Array.isArray(res.topItems) ? res.topItems : state.topItems;
+        state.fetchedAt = res.fetchedAt || new Date().toISOString();
+        saveCache();
+        if (state.activeTab === 'orders') renderOrdersAll();
+        if (prevCount > 0 && newOrders.length > 0) {
+          showToast(`${newOrders.length} new order${newOrders.length > 1 ? 's' : ''} received`);
+        }
+      } catch (_) {}
+    }, 60000);
   }
 
   async function bootstrapAuth() {
@@ -293,6 +330,10 @@
 
   function clearSession() {
     state.token = '';
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
     localStorage.removeItem(STORAGE_TOKEN);
   }
 
@@ -461,6 +502,7 @@
       state.orders = Array.isArray(res.orders) ? res.orders : [];
       state.statuses = Array.isArray(res.statuses) && res.statuses.length ? res.statuses : DEFAULT_STATUSES.slice();
       state.summary = res.summary || null;
+      state.topItems = Array.isArray(res.topItems) ? res.topItems : [];
       state.fetchedAt = res.fetchedAt || new Date().toISOString();
       state.version = res.version || state.version;
 
@@ -523,20 +565,77 @@
     };
   }
 
+  function matchesPeriod(order) {
+    if (state.filterPeriod === 'all') return true;
+    const ms = Date.parse(order.timestamp || '');
+    if (isNaN(ms)) return false;
+    const now = Date.now();
+    if (state.filterPeriod === 'today') {
+      const a = new Date(ms).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' });
+      const b = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' });
+      return a === b;
+    }
+    const days = state.filterPeriod === '7d' ? 7 : 30;
+    return (now - ms) <= days * 86400000;
+  }
+
+  function getPeriodOrders() {
+    return state.orders.filter(matchesPeriod);
+  }
+
   function getFilteredOrders() {
     const q = state.searchQuery.trim().toLowerCase();
-    return state.orders.filter((o) => {
+    return getPeriodOrders().filter((o) => {
       if (state.filterStatus !== 'All' && o.paymentStatus !== state.filterStatus) {
         return false;
       }
       if (!q) return true;
-      return [o.orderRef, o.name, o.contact, o.address, o.items, o.paymentStatus, o.adminNotes]
+      return [o.orderRef, o.name, o.contact, o.address, o.items, o.paymentStatus, o.adminNotes, o.customerNote]
         .some((field) => String(field || '').toLowerCase().includes(q));
     });
   }
 
+  function computeSummaryForPeriod(list) {
+    const counts = {};
+    let paidRev = 0;
+    let awaiting = 0;
+    let completed = 0;
+    let inProg = 0;
+    let todayCount = 0;
+    let todayRev = 0;
+    const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' });
+    list.forEach((o) => {
+      counts[o.paymentStatus] = (counts[o.paymentStatus] || 0) + 1;
+      const cancelled = o.paymentStatus === 'Cancelled' || o.paymentStatus === 'Refunded';
+      if (['Paid', 'Verified', 'Processing', 'Shipped', 'Completed'].includes(o.paymentStatus)) {
+        paidRev += Number(o.totalFee) || 0;
+      }
+      if (o.paymentStatus === 'Paid') awaiting++;
+      if (o.paymentStatus === 'Completed') completed++;
+      if (['Verified', 'Processing', 'Shipped'].includes(o.paymentStatus)) inProg++;
+      const ms = Date.parse(o.timestamp || '');
+      if (!isNaN(ms) && new Date(ms).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) === todayKey) {
+        todayCount++;
+        if (!cancelled) todayRev += Number(o.totalFee) || 0;
+      }
+    });
+    return {
+      totalOrders: list.length,
+      todayOrders: todayCount,
+      awaitingVerification: awaiting,
+      pendingPayment: counts['Pending Payment'] || 0,
+      paidRevenue: paidRev,
+      todayRevenue: todayRev,
+      completed,
+      processing: inProg,
+      productCount: state.summary ? state.summary.productCount : (state.catalog ? state.catalog.products.length : 0),
+      statusCounts: counts
+    };
+  }
+
   function renderOrdersAll() {
-    const s = state.summary || computeSummaryFallback();
+    const periodOrders = getPeriodOrders();
+    const s = state.filterPeriod === 'all' && state.summary ? state.summary : computeSummaryForPeriod(periodOrders);
     $('sum-total-orders').textContent = String(s.totalOrders || 0);
     $('sum-today-orders').textContent = `${s.todayOrders || 0} today`;
     $('sum-awaiting').textContent = String(s.awaitingVerification || 0);
@@ -546,7 +645,7 @@
     $('sum-completed').textContent = String(s.completed || 0);
     $('sum-in-progress').textContent = `${s.processing || 0} in progress`;
 
-    $('nav-orders-count').textContent = String(s.totalOrders || 0);
+    $('nav-orders-count').textContent = String(state.orders.length);
     if (typeof s.productCount === 'number') {
       $('nav-catalog-count').textContent = String(s.productCount);
     }
@@ -724,7 +823,14 @@
 
       <div class="detail-section">
         <div class="detail-section-head">
-          <h3 class="detail-section-title">Customer and delivery</h3>
+          <h3 class="detail-section-title">Quick actions</h3>
+        </div>
+        <div class="quick-actions-row">
+          ${order.paymentStatus === 'Paid' ? `<button id="btn-quick-verify" type="button" class="btn btn-primary btn-sm">Verify and process</button>` : ''}
+          ${order.contact ? `<a href="tel:${escapeHtml(order.contact.replace(/[^+\d]/g, ''))}" class="btn btn-sm">Call</a>` : ''}
+          ${order.contact ? `<a href="sms:${escapeHtml(order.contact.replace(/[^+\d]/g, ''))}" class="btn btn-sm">SMS</a>` : ''}
+          <button id="btn-copy-update-msg" type="button" class="btn btn-sm">Copy update</button>
+          <button id="btn-print-slip" type="button" class="btn btn-sm">Print slip</button>
         </div>
         <div class="kv-list">
           <div class="kv-row">
@@ -780,8 +886,12 @@
             <select id="detail-status-select" class="select">${statusOptions}</select>
           </div>
           <div class="field">
-            <label for="detail-notes">Internal notes</label>
-            <textarea id="detail-notes" class="textarea" placeholder="Tracking number, pickup time, or verification note...">${escapeHtml(order.adminNotes || '')}</textarea>
+            <label for="detail-customer-note">Customer update (visible in Order Tracker)</label>
+            <input id="detail-customer-note" type="text" class="input" placeholder="e.g. Ready for pickup, or courier tracking #" value="${escapeHtml(order.customerNote || '')}">
+          </div>
+          <div class="field">
+            <label for="detail-notes">Internal notes (private)</label>
+            <textarea id="detail-notes" class="textarea" placeholder="Private admin note...">${escapeHtml(order.adminNotes || '')}</textarea>
           </div>
           <button id="btn-save-order" type="submit" class="btn btn-primary btn-full">Save changes</button>
         </form>
@@ -804,6 +914,23 @@
     if (copyContact) copyContact.addEventListener('click', () => copyText(order.contact, 'Contact number'));
     const copyAddr = $('btn-copy-address');
     if (copyAddr) copyAddr.addEventListener('click', () => copyText(order.address, 'Address'));
+
+    const quickVerify = $('btn-quick-verify');
+    if (quickVerify) {
+      quickVerify.addEventListener('click', () => {
+        $('detail-status-select').value = 'Processing';
+        handleSaveOrder(new Event('submit'), order);
+      });
+    }
+    $('btn-copy-update-msg').addEventListener('click', () => {
+      const firstName = String(order.name || '').trim().split(' ')[0] || 'there';
+      const note = order.customerNote ? ` Update: ${order.customerNote}` : '';
+      const msg = order.paymentStatus === 'Pending Payment'
+        ? `Hi ${firstName}, your RoboStore order ${order.orderRef} (${formatCurrency(order.totalFee)}) is waiting for payment confirmation. Please upload your receipt to proceed.`
+        : `Hi ${firstName}, your RoboStore order ${order.orderRef} is now marked ${order.paymentStatus}.${note} Thank you!`;
+      copyText(msg, 'Update message');
+    });
+    $('btn-print-slip').addEventListener('click', () => printPackingSlip(order));
 
     const loadRecBtn = $('btn-load-receipt');
     if (loadRecBtn) loadRecBtn.addEventListener('click', () => loadReceipt(order, true));
@@ -862,10 +989,46 @@
     $('receipt-modal').classList.remove('hidden');
   }
 
+  function printPackingSlip(order) {
+    const items = Array.isArray(order.parsedItems) && order.parsedItems.length
+      ? order.parsedItems
+      : (order.items ? [{ name: order.items, qty: 1 }] : []);
+    const rows = items.map((it) => `
+      <tr>
+        <td><span class="slip-check"></span>${escapeHtml(it.name)}</td>
+        <td style="text-align:right;font-family:var(--font-mono);font-weight:700;">x${escapeHtml(it.qty)}</td>
+      </tr>`).join('');
+    $('packing-slip-print').innerHTML = `
+      <div class="slip-header">
+        <div>
+          <h1 class="slip-title">RoboStore Packing Slip</h1>
+          <div>${escapeHtml(formatDateFull(order.timestamp))}</div>
+        </div>
+        <div style="text-align:right;">
+          <div class="slip-ref">${escapeHtml(order.orderRef)}</div>
+          <div>${escapeHtml(order.paymentStatus)}</div>
+        </div>
+      </div>
+      <div style="margin-bottom:12px;">
+        <div><strong>Customer:</strong> ${escapeHtml(order.name || '—')}</div>
+        <div><strong>Contact:</strong> ${escapeHtml(order.contact || '—')}</div>
+        <div><strong>Address:</strong> ${escapeHtml(order.address || '—')}</div>
+      </div>
+      <table class="slip-table">
+        <thead><tr><th>Item</th><th style="text-align:right;">Qty</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <div class="slip-total">Total: ${escapeHtml(formatCurrency(order.totalFee))}</div>
+      ${order.customerNote ? `<p style="margin-top:12px;"><strong>Note:</strong> ${escapeHtml(order.customerNote)}</p>` : ''}
+    `;
+    window.print();
+  }
+
   async function handleSaveOrder(e, order) {
     e.preventDefault();
     const newStatus = $('detail-status-select').value;
     const adminNotes = $('detail-notes').value.trim();
+    const customerNote = $('detail-customer-note').value.trim();
     const btn = $('btn-save-order');
     btn.disabled = true;
     btn.textContent = 'Saving...';
@@ -874,7 +1037,8 @@
       const res = await apiPost('adminUpdateOrderStatus', {
         orderRef: order.orderRef,
         status: newStatus,
-        adminNotes
+        adminNotes,
+        customerNote
       });
       if (!res || !res.ok) {
         if (res && res.unauthorized) return handleUnauthorized(res.error);
@@ -883,6 +1047,7 @@
 
       order.paymentStatus = res.paymentStatus || newStatus;
       order.adminNotes = res.adminNotes !== undefined ? res.adminNotes : adminNotes;
+      order.customerNote = res.customerNote !== undefined ? res.customerNote : customerNote;
       order.updatedAt = res.updatedAt || new Date().toISOString();
       state.summary = null; // recompute immediately from updated local state
       saveCache();
@@ -1003,6 +1168,7 @@
       };
       $('nav-catalog-count').textContent = String(state.catalog.products.length);
       renderCatalog();
+      renderSellerInfoForm();
     } catch (err) {
       $('catalog-error-text').textContent = err.message;
       $('catalog-error').classList.remove('hidden');
@@ -1032,14 +1198,17 @@
         const thumb = img
           ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
           : `<div class="prod-thumb" aria-hidden="true"></div>`;
+        const stockPill = typeof p.stock === 'number' && !isNaN(p.stock)
+          ? (p.stock <= 0 ? `<span class="stock-pill out">Out</span>` : (p.stock <= 5 ? `<span class="stock-pill low">${p.stock} left</span>` : `<span class="stock-pill" style="background:var(--surface-muted);color:var(--ink-secondary);">${p.stock}</span>`))
+          : '';
         return `
           <tr class="catalog-row" data-prod-id="${escapeHtml(p.id)}">
             <td>
               <div class="prod-cell">
                 ${thumb}
                 <div style="min-width:0;overflow:hidden;">
-                  <div style="font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name || 'Untitled')}</div>
-                  <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
+                  <div style="font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name || 'Untitled')}${stockPill}</div>
+                  <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.category ? p.category + ' — ' : '')}${escapeHtml(p.description || '')}</div>
                 </div>
               </div>
             </td>
@@ -1056,12 +1225,15 @@
         const thumb = img
           ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
           : `<div class="prod-thumb" aria-hidden="true"></div>`;
+        const stockPill = typeof p.stock === 'number' && !isNaN(p.stock)
+          ? (p.stock <= 0 ? `<span class="stock-pill out">Out</span>` : (p.stock <= 5 ? `<span class="stock-pill low">${p.stock} left</span>` : ''))
+          : '';
         return `
           <button type="button" class="catalog-mobile-row" data-prod-id="${escapeHtml(p.id)}">
             ${thumb}
             <div class="catalog-mobile-body">
-              <div class="catalog-mobile-name">${escapeHtml(p.name || 'Untitled')}</div>
-              ${p.description ? `<div class="catalog-mobile-desc">${escapeHtml(p.description)}</div>` : ''}
+              <div class="catalog-mobile-name">${escapeHtml(p.name || 'Untitled')}${stockPill}</div>
+              ${(p.category || p.description) ? `<div class="catalog-mobile-desc">${escapeHtml(p.category ? p.category + ' — ' : '')}${escapeHtml(p.description || '')}</div>` : ''}
               <div class="catalog-mobile-meta">
                 <span class="catalog-mobile-price">${escapeHtml(formatCurrency(p.price))}</span>
                 <span class="catalog-mobile-id">${escapeHtml(p.id)}</span>
@@ -1071,6 +1243,8 @@
           </button>`;
       }).join('');
     }
+
+    renderInsights();
 
     const fp = state.catalog.featuredProducts || [];
     const fpList = $('featured-list');
@@ -1383,6 +1557,10 @@
     $('prod-name').value = isEdit ? (product.name || '') : '';
     $('prod-price').value = isEdit ? Number(product.price || 0).toFixed(2) : '';
     $('prod-desc').value = isEdit ? (product.description || '') : '';
+    $('prod-category').value = isEdit ? (product.category || '') : '';
+    $('prod-stock').value = (isEdit && typeof product.stock === 'number' && !isNaN(product.stock)) ? String(product.stock) : '';
+    const cats = state.catalog ? [...new Set(state.catalog.products.map((p) => String(p.category || '').trim()).filter(Boolean))].sort() : [];
+    $('prod-category-list').innerHTML = cats.map((c) => `<option value="${escapeHtml(c)}">`).join('');
     const imgVal = isEdit ? (product.rawImageUrl || product.imageUrl || '') : '';
     $('prod-image-url').value = imgVal;
     $('prod-img-preview').src = previewDriveUrl(imgVal);
@@ -1495,6 +1673,9 @@
     const id = $('prod-id').value.trim();
     const description = $('prod-desc').value.trim();
     const imageUrl = $('prod-image-url').value.trim();
+    const category = $('prod-category').value.trim();
+    const stockRaw = $('prod-stock').value.trim();
+    const stock = stockRaw === '' ? '' : Math.max(0, Math.floor(Number(stockRaw) || 0));
 
     if (!name) {
       errEl.textContent = 'Enter a product name.';
@@ -1514,7 +1695,7 @@
     try {
       const res = await apiPost('adminSaveProduct', {
         originalId: state.editingProductId,
-        product: { id, name, description, price, imageUrl }
+        product: { id, name, description, price, imageUrl, category, stock }
       });
       if (!res || !res.ok) {
         if (res && res.unauthorized) return handleUnauthorized(res.error);
@@ -1603,7 +1784,126 @@
     });
 
     if (tab === 'catalog') loadCatalog();
-    if (tab === 'settings') updateCacheInfo();
+    if (tab === 'settings') {
+      updateCacheInfo();
+      if (!state.catalog && navigator.onLine) loadCatalog();
+      else renderSellerInfoForm();
+    }
+  }
+
+  function renderInsights() {
+    const el = $('insights-list');
+    if (!el) return;
+    let items = Array.isArray(state.topItems) && state.topItems.length ? state.topItems : [];
+    if (!items.length && state.orders.length) {
+      const map = {};
+      state.orders.forEach((o) => {
+        if (o.paymentStatus === 'Cancelled' || o.paymentStatus === 'Refunded') return;
+        (o.parsedItems || []).forEach((it) => {
+          const k = String(it.name || '').trim();
+          if (!k) return;
+          if (!map[k]) map[k] = { name: k, qty: 0, orders: 0 };
+          map[k].qty += parseInt(it.qty, 10) || 1;
+          map[k].orders += 1;
+        });
+      });
+      items = Object.values(map).sort((a, b) => b.qty - a.qty).slice(0, 10);
+    }
+    if (!items.length) {
+      el.innerHTML = `<div style="text-align:center;color:var(--ink-muted);padding:12px 0;font-size:13px;">No sales data yet.</div>`;
+      return;
+    }
+    const maxQty = Math.max(1, items[0].qty);
+    el.innerHTML = items.map((it) => {
+      const pct = Math.max(4, Math.round((it.qty / maxQty) * 100));
+      return `
+        <div class="insight-row">
+          <span class="insight-name">${escapeHtml(it.name)}</span>
+          <span class="insight-qty">${escapeHtml(it.qty)} sold</span>
+          <div class="insight-track"><div class="insight-fill" style="width:${pct}%"></div></div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderSellerInfoForm() {
+    if (!state.catalog || !state.catalog.sellerInfo) return;
+    const s = state.catalog.sellerInfo;
+    const qrRaw = s.rawQrCodeUrl || s.qrCodeUrl || '';
+    $('seller-qr-url').value = qrRaw;
+    $('seller-qr-preview').src = previewDriveUrl(qrRaw);
+    $('seller-bank-input').value = s.bankName || '';
+    $('seller-acct-num-input').value = s.accountNumber || '';
+    $('seller-acct-name-input').value = s.accountName || '';
+    $('seller-contact-input').value = s.contactNumber || '';
+  }
+
+  async function handleSellerQrUpload(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    state.uploadingQrImage = true;
+    $('seller-qr-upload-label').textContent = 'Uploading...';
+    $('save-seller-btn').disabled = true;
+    try {
+      const compressed = await compressImageToBase64(file, 900, 0.9);
+      $('seller-qr-preview').src = compressed.dataUrl;
+      const res = await apiPost('adminUploadProductImage', {
+        productId: 'seller_qr',
+        fileName: 'seller_qr.jpg',
+        fileType: compressed.fileType,
+        base64Data: compressed.base64Data
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Upload failed.');
+      }
+      $('seller-qr-url').value = res.imageUrl;
+      $('seller-qr-preview').src = safeUrl(res.imageUrl);
+      showToast('QR image uploaded — tap Save payment details');
+    } catch (err) {
+      showToast('QR upload failed: ' + err.message);
+    } finally {
+      $('seller-qr-upload-label').textContent = 'Upload QR image';
+      $('save-seller-btn').disabled = false;
+      state.uploadingQrImage = false;
+      $('seller-qr-file').value = '';
+    }
+  }
+
+  async function handleSaveSellerInfo(e) {
+    e.preventDefault();
+    if (state.uploadingQrImage) return;
+    const msg = $('seller-info-msg');
+    msg.className = 'alert hidden';
+    const btn = $('save-seller-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+
+    const sellerInfo = {
+      qrCodeUrl: $('seller-qr-url').value.trim(),
+      bankName: $('seller-bank-input').value.trim(),
+      accountNumber: $('seller-acct-num-input').value.trim(),
+      accountName: $('seller-acct-name-input').value.trim(),
+      contactNumber: $('seller-contact-input').value.trim()
+    };
+
+    try {
+      const res = await apiPost('adminSaveSellerInfo', { sellerInfo });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not save payment details.');
+      }
+      if (!state.catalog) state.catalog = { products: [], featuredProducts: [], sellerInfo: {} };
+      state.catalog.sellerInfo = res.sellerInfo || sellerInfo;
+      msg.textContent = 'Payment details saved to SellerInfo sheet.';
+      msg.className = 'alert alert-info';
+      showToast('Payment details saved');
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = 'alert alert-error';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Save payment details';
+    }
   }
 
   // --- Install Prompt ---
@@ -1749,6 +2049,28 @@
       $(id).addEventListener('change', renderFpItems);
     });
     bindHoldToDeleteFeatured();
+
+    $('period-select').addEventListener('change', (e) => {
+      state.filterPeriod = e.target.value || 'all';
+      renderOrdersAll();
+    });
+
+    $('auto-refresh-toggle').checked = state.autoRefresh;
+    $('auto-refresh-toggle').addEventListener('change', (e) => {
+      state.autoRefresh = Boolean(e.target.checked);
+      localStorage.setItem(STORAGE_AUTO_REFRESH, state.autoRefresh ? '1' : '0');
+      configureAutoRefresh();
+      showToast(state.autoRefresh ? 'Auto-refresh enabled' : 'Auto-refresh paused');
+    });
+
+    $('seller-info-form').addEventListener('submit', handleSaveSellerInfo);
+    $('seller-qr-url').addEventListener('input', (e) => {
+      $('seller-qr-preview').src = previewDriveUrl(e.target.value);
+    });
+    $('seller-qr-preview').addEventListener('error', () => {
+      $('seller-qr-preview').src = './icons/logo.webp';
+    });
+    $('seller-qr-file').addEventListener('change', handleSellerQrUpload);
 
     $('status-chips').addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');
