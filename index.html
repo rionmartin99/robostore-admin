@@ -264,9 +264,13 @@
             <div id="catalog-mobile-list" class="catalog-mobile-list"></div>
           </div>
 
-          <div id="featured-panel" class="panel hidden">
+          <div id="featured-panel" class="panel">
             <div class="panel-header">
               <h2>Featured packages</h2>
+              <button id="add-featured-btn" type="button" class="btn btn-sm btn-primary">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>Add package</span>
+              </button>
             </div>
             <div id="featured-list" class="panel-body"></div>
           </div>
@@ -407,6 +411,90 @@
           <div class="modal-form-actions-right">
             <button type="button" class="btn" data-close="product-modal">Cancel</button>
             <button id="prod-save-btn" type="submit" class="btn btn-primary">Save product</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Featured Package Add/Edit Modal -->
+  <div id="featured-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="featured-modal-title">
+    <div class="modal-content modal-form-card">
+      <div class="modal-bar">
+        <h2 id="featured-modal-title" style="margin:0;font-size:16px;font-weight:600;">Edit featured package</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close="featured-modal">Close</button>
+      </div>
+
+      <form id="featured-form" class="product-form" novalidate>
+        <div id="featured-form-error" class="alert alert-error hidden" role="alert"></div>
+
+        <div class="field">
+          <label for="fp-title">Package title</label>
+          <input id="fp-title" type="text" class="input" placeholder="e.g. MIGO Starter Kit" required>
+        </div>
+
+        <div class="field">
+          <label for="fp-desc">Description</label>
+          <textarea id="fp-desc" class="textarea" rows="3" placeholder="Short promotional summary shown on the storefront..."></textarea>
+        </div>
+
+        <div class="field">
+          <label for="fp-image-urls">Image URLs</label>
+          <div id="fp-thumb-strip" class="fp-thumb-strip"></div>
+          <textarea id="fp-image-urls" class="textarea mono" rows="2" placeholder="Comma-separated image URLs (slideshow if multiple)" style="font-size:12px;"></textarea>
+          <div class="product-upload-row">
+            <label class="btn btn-sm" for="fp-image-file" style="cursor:pointer;">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span id="fp-upload-label">Upload image</span>
+            </label>
+            <input id="fp-image-file" type="file" accept="image/*" class="sr-only">
+            <span id="fp-upload-hint" class="field-hint">Appends uploaded image to slideshow</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Included products (<span id="fp-items-count" class="tabular">0</span>/20)</label>
+          <div class="fp-picker-row">
+            <select id="fp-prod-select" class="select"></select>
+            <input id="fp-prod-qty" type="number" class="input tabular fp-qty-input" min="1" step="1" value="1" aria-label="Quantity">
+            <button id="fp-add-item-btn" type="button" class="btn">Add</button>
+          </div>
+          <ul id="fp-items-list" class="fp-items-list"></ul>
+          <div id="fp-price-summary" class="fp-price-summary tabular"></div>
+        </div>
+
+        <div class="fp-discount-box">
+          <label class="fp-check-row" for="fp-discount-active">
+            <input id="fp-discount-active" type="checkbox">
+            <span>Enable package discount</span>
+          </label>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="fp-discount-type">Discount type</label>
+              <select id="fp-discount-type" class="select">
+                <option value="fixed">Fixed amount (PHP)</option>
+                <option value="percentage">Percentage (%)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="fp-discount-value">Discount value</label>
+              <input id="fp-discount-value" type="number" class="input tabular" min="0" step="0.01" placeholder="0">
+            </div>
+          </div>
+          <div class="field">
+            <label for="fp-expiration">Expiration date and time</label>
+            <input id="fp-expiration" type="datetime-local" class="input tabular">
+          </div>
+        </div>
+
+        <div class="modal-form-actions">
+          <button id="fp-delete-btn" type="button" class="btn btn-danger-outline btn-sm hidden">
+            <span class="hold-progress" aria-hidden="true"></span>
+            <span>Hold to delete</span>
+          </button>
+          <div class="modal-form-actions-right">
+            <button type="button" class="btn" data-close="featured-modal">Cancel</button>
+            <button id="fp-save-btn" type="submit" class="btn btn-primary">Save package</button>
           </div>
         </div>
       </form>

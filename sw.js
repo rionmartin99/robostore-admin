@@ -1,4 +1,4 @@
-const CACHE_NAME = 'robostore-admin-v3';
+const CACHE_NAME = 'robostore-admin-v4';
 const APP_SHELL = [
   './',
   './index.html',
@@ -38,33 +38,38 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  if (req.mode === 'navigate') {
+  // Network-first for HTML, CSS, JS, and manifest so updates stay synchronized immediately
+  const isCodeAsset = req.mode === 'navigate'
+    || /\.(html|css|js|webmanifest)$/i.test(url.pathname)
+    || url.pathname.endsWith('/');
+
+  if (isCodeAsset) {
     event.respondWith(
       fetch(req)
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
+            const key = req.mode === 'navigate' ? './index.html' : req;
+            caches.open(CACHE_NAME).then((cache) => cache.put(key, copy));
           }
           return res;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(() => caches.match(req.mode === 'navigate' ? './index.html' : req))
     );
     return;
   }
 
+  // Cache-first for static icons/images
   event.respondWith(
     caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
+      if (cached) return cached;
+      return fetch(req).then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      });
     })
   );
 });

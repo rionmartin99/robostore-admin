@@ -31,6 +31,8 @@
     catalogSearch: '',
     editingProductId: '',
     uploadingImage: false,
+    editingFeatured: null, // { rowNumber, originalTitle, items: [{id, qty}] }
+    uploadingFpImage: false,
     deferredInstall: null,
     isOffline: !navigator.onLine,
     holdTimer: null
@@ -1035,9 +1037,9 @@
             <td>
               <div class="prod-cell">
                 ${thumb}
-                <div style="min-width:0;">
-                  <div style="font-weight:600;color:var(--ink);">${escapeHtml(p.name || 'Untitled')}</div>
-                  <div style="font-size:12px;color:var(--ink-muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
+                <div style="min-width:0;overflow:hidden;">
+                  <div style="font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name || 'Untitled')}</div>
+                  <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
                 </div>
               </div>
             </td>
@@ -1071,22 +1073,289 @@
     }
 
     const fp = state.catalog.featuredProducts || [];
-    const fpPanel = $('featured-panel');
-    if (fp.length) {
-      fpPanel.classList.remove('hidden');
-      $('featured-list').innerHTML = fp.map((f) => {
+    const fpList = $('featured-list');
+    if (!fp.length) {
+      fpList.innerHTML = `<div style="text-align:center;color:var(--ink-muted);padding:16px 0;font-size:13px;">No featured packages yet. Tap "Add package" to create a bundle.</div>`;
+    } else {
+      fpList.innerHTML = fp.map((f, idx) => {
+        const imgs = String(f.imageUrls || '').split(',').map((u) => u.trim()).filter(Boolean);
+        const thumb = imgs[0] ? `<img src="${escapeHtml(safeUrl(imgs[0]))}" alt="" class="prod-thumb" loading="lazy">` : `<div class="prod-thumb" aria-hidden="true"></div>`;
+        const items = parseFeaturedItems(f);
+        const regular = calcPackageRegularPrice(items);
         const discount = f.isDiscountActive
           ? (String(f.discountType).toLowerCase() === 'percentage' ? `${f.discountValue}% off` : `${formatCurrency(f.discountValue)} off`)
-          : 'No active discount';
+          : 'Discount off';
+        const statusBadge = f.isDiscountActive
+          ? `<span class="badge badge-completed"><span class="badge-dot"></span>Active</span>`
+          : `<span class="badge badge-pending"><span class="badge-dot"></span>Inactive</span>`;
         return `
-          <div style="padding:8px 0;border-bottom:1px solid var(--border-subtle);">
-            <div style="font-weight:600;">${escapeHtml(f.title)}</div>
-            <div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(discount)}${f.expirationTime ? ' — expires ' + escapeHtml(formatDateFull(f.expirationTime)) : ''}</div>
+          <div class="fp-row" data-fp-index="${idx}">
+            <div class="fp-row-left">
+              ${thumb}
+              <div style="min-width:0;">
+                <div class="fp-row-title">${escapeHtml(f.title)}</div>
+                <div class="fp-row-sub tabular">${items.length} item(s) — ${escapeHtml(formatCurrency(regular))} — ${escapeHtml(discount)}${f.expirationTime ? ' — exp ' + escapeHtml(formatDateShort(f.expirationTime)) : ''}</div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+              <span class="hide-sm">${statusBadge}</span>
+              <button type="button" class="btn btn-sm" data-fp-index="${idx}">Edit</button>
+            </div>
           </div>`;
       }).join('');
-    } else {
-      fpPanel.classList.add('hidden');
     }
+  }
+
+  function parseFeaturedItems(f) {
+    if (Array.isArray(f && f.items) && f.items.length) {
+      return f.items.map((it) => ({ id: String(it.id || '').trim(), qty: Math.max(1, parseInt(it.qty, 10) || 1) })).filter((it) => it.id);
+    }
+    const raw = String((f && f.associatedProducts) || '');
+    return raw.split(',').map((s) => s.trim()).filter(Boolean).map((part) => {
+      const ps = part.split(':');
+      return { id: (ps[0] || '').trim(), qty: Math.max(1, parseInt(ps[1] || '1', 10) || 1) };
+    }).filter((it) => it.id);
+  }
+
+  function calcPackageRegularPrice(items) {
+    if (!state.catalog) return 0;
+    return (items || []).reduce((sum, it) => {
+      const p = state.catalog.products.find((x) => x.id === it.id);
+      return sum + (p ? (Number(p.price) || 0) * it.qty : 0);
+    }, 0);
+  }
+
+  function toDatetimeLocalValue(str) {
+    const s = String(str || '').trim();
+    if (!s) return '';
+    // Match YYYY-MM-DDTHH:mm directly if already local format
+    const m = s.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})/);
+    if (m && !/Z$|[+-]\d{2}:\d{2}$/.test(s)) return m[1];
+    const ms = Date.parse(s);
+    if (isNaN(ms)) return '';
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function openFeaturedModal(fp) {
+    const isEdit = Boolean(fp && fp.title);
+    state.editingFeatured = {
+      rowNumber: isEdit ? (fp.rowNumber || 0) : 0,
+      originalTitle: isEdit ? fp.title : '',
+      items: isEdit ? parseFeaturedItems(fp) : []
+    };
+
+    $('featured-modal-title').textContent = isEdit ? 'Edit featured package' : 'Add featured package';
+    $('fp-save-btn').textContent = isEdit ? 'Save changes' : 'Add package';
+    $('featured-form-error').classList.add('hidden');
+    $('featured-form-error').textContent = '';
+
+    $('fp-title').value = isEdit ? (fp.title || '') : '';
+    $('fp-desc').value = isEdit ? (fp.description || '') : '';
+    $('fp-image-urls').value = isEdit ? (fp.rawImageUrls !== undefined ? fp.rawImageUrls : (fp.imageUrls || '')) : '';
+    $('fp-image-file').value = '';
+    $('fp-upload-label').textContent = 'Upload image';
+    $('fp-upload-hint').textContent = 'Appends uploaded image to slideshow';
+
+    $('fp-discount-active').checked = isEdit ? Boolean(fp.isDiscountActive) : true;
+    $('fp-discount-type').value = (isEdit && String(fp.discountType).toLowerCase() === 'percentage') ? 'percentage' : 'fixed';
+    $('fp-discount-value').value = isEdit ? String(fp.discountValue || 0) : '0';
+    $('fp-expiration').value = isEdit ? toDatetimeLocalValue(fp.expirationTime) : '';
+
+    // Populate product picker dropdown
+    const products = (state.catalog && state.catalog.products) || [];
+    $('fp-prod-select').innerHTML = products.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(formatCurrency(p.price))})</option>`).join('');
+    $('fp-prod-qty').value = '1';
+
+    const delBtn = $('fp-delete-btn');
+    delBtn.classList.toggle('hidden', !isEdit);
+    delBtn.disabled = false;
+    delBtn.classList.remove('holding');
+
+    renderFpThumbs();
+    renderFpItems();
+    $('featured-modal').classList.remove('hidden');
+    setTimeout(() => $('fp-title').focus(), 40);
+  }
+
+  function renderFpThumbs() {
+    const raw = $('fp-image-urls').value;
+    const urls = raw.split(',').map((u) => u.trim()).filter(Boolean);
+    $('fp-thumb-strip').innerHTML = urls.map((u, i) => `
+      <div class="fp-thumb-item">
+        <img src="${escapeHtml(previewDriveUrl(u))}" alt="" onerror="this.src='./icons/logo.webp'">
+        <button type="button" class="fp-thumb-remove" data-fp-rm-img="${i}" aria-label="Remove image">×</button>
+      </div>`).join('');
+  }
+
+  function renderFpItems() {
+    const items = (state.editingFeatured && state.editingFeatured.items) || [];
+    $('fp-items-count').textContent = String(items.length);
+    const products = (state.catalog && state.catalog.products) || [];
+
+    $('fp-items-list').innerHTML = items.map((it, idx) => {
+      const p = products.find((x) => x.id === it.id);
+      const label = p ? p.name : `Unknown (${it.id})`;
+      const unit = p ? formatCurrency(p.price) : 'Missing ID';
+      return `
+        <li class="fp-item-row">
+          <div class="fp-item-info">
+            <div class="fp-item-name">${escapeHtml(label)}</div>
+            <div class="fp-item-sub">${escapeHtml(it.id)} — ${escapeHtml(unit)}</div>
+          </div>
+          <div class="fp-item-controls">
+            <input type="number" min="1" step="1" class="input fp-item-qty tabular" value="${it.qty}" data-fp-qty-idx="${idx}" aria-label="Quantity for ${escapeHtml(label)}">
+            <button type="button" class="btn btn-ghost btn-sm" data-fp-rm-idx="${idx}" aria-label="Remove ${escapeHtml(label)}">Remove</button>
+          </div>
+        </li>`;
+    }).join('');
+
+    const regular = calcPackageRegularPrice(items);
+    const active = $('fp-discount-active').checked;
+    const type = $('fp-discount-type').value;
+    const val = Math.max(0, Number($('fp-discount-value').value) || 0);
+    let finalPrice = regular;
+    if (active) {
+      finalPrice = Math.max(0, type === 'percentage' ? regular * (1 - val / 100) : regular - val);
+    }
+    $('fp-price-summary').innerHTML = `<span>Regular: <strong>${escapeHtml(formatCurrency(regular))}</strong></span><span>Final: <strong>${escapeHtml(formatCurrency(finalPrice))}</strong></span>`;
+  }
+
+  async function handleFpImageUpload(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    state.uploadingFpImage = true;
+    $('fp-upload-label').textContent = 'Uploading...';
+    $('fp-upload-hint').textContent = 'Compressing and uploading to Drive...';
+    $('fp-save-btn').disabled = true;
+    $('featured-form-error').classList.add('hidden');
+    try {
+      const compressed = await compressImageToBase64(file);
+      const res = await apiPost('adminUploadProductImage', {
+        productId: ($('fp-title').value.trim() || 'package') + '_slide',
+        fileName: file.name.replace(/\.[^.]+$/, '') + (compressed.fileType === 'image/png' ? '.png' : '.jpg'),
+        fileType: compressed.fileType,
+        base64Data: compressed.base64Data
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Upload failed.');
+      }
+      const existing = $('fp-image-urls').value.split(',').map((s) => s.trim()).filter(Boolean);
+      existing.push(res.imageUrl);
+      $('fp-image-urls').value = existing.join(', ');
+      renderFpThumbs();
+      $('fp-upload-hint').textContent = 'Uploaded and appended';
+      showToast('Package image uploaded');
+    } catch (err) {
+      $('fp-upload-hint').textContent = 'Upload failed';
+      $('featured-form-error').textContent = err.message;
+      $('featured-form-error').classList.remove('hidden');
+    } finally {
+      $('fp-upload-label').textContent = 'Upload image';
+      $('fp-save-btn').disabled = false;
+      state.uploadingFpImage = false;
+      $('fp-image-file').value = '';
+    }
+  }
+
+  async function handleSaveFeatured(e) {
+    e.preventDefault();
+    if (state.uploadingFpImage || !state.editingFeatured) return;
+    const errEl = $('featured-form-error');
+    errEl.classList.add('hidden');
+
+    const title = $('fp-title').value.trim();
+    if (!title) {
+      errEl.textContent = 'Enter a package title.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const expRaw = $('fp-expiration').value.trim();
+    const expirationTime = expRaw ? (expRaw.length === 16 ? expRaw + ':00' : expRaw) : '';
+    const pkg = {
+      title,
+      description: $('fp-desc').value.trim(),
+      rawImageUrls: $('fp-image-urls').value.trim(),
+      items: state.editingFeatured.items.slice(0, 20),
+      isDiscountActive: $('fp-discount-active').checked,
+      discountType: $('fp-discount-type').value,
+      discountValue: Math.max(0, Number($('fp-discount-value').value) || 0),
+      expirationTime
+    };
+
+    const btn = $('fp-save-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    try {
+      const res = await apiPost('adminSaveFeaturedPackage', {
+        rowNumber: state.editingFeatured.rowNumber,
+        originalTitle: state.editingFeatured.originalTitle,
+        pkg
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not save package.');
+      }
+      if (state.catalog && Array.isArray(res.featuredProducts)) {
+        state.catalog.featuredProducts = res.featuredProducts;
+      }
+      renderCatalog();
+      $('featured-modal').classList.add('hidden');
+      showToast(res.mode === 'updated' ? 'Package updated' : 'Package added');
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = state.editingFeatured.originalTitle ? 'Save changes' : 'Add package';
+    }
+  }
+
+  function bindHoldToDeleteFeatured() {
+    const btn = $('fp-delete-btn');
+    if (!btn) return;
+    let t = null;
+    const startHold = (ev) => {
+      if (ev.button && ev.button !== 0) return;
+      if (!state.editingFeatured || !state.editingFeatured.originalTitle) return;
+      clearTimeout(t);
+      btn.classList.add('holding');
+      t = setTimeout(async () => {
+        btn.classList.remove('holding');
+        btn.disabled = true;
+        try {
+          const res = await apiPost('adminDeleteFeaturedPackage', {
+            rowNumber: state.editingFeatured.rowNumber,
+            title: state.editingFeatured.originalTitle
+          });
+          if (!res || !res.ok) {
+            if (res && res.unauthorized) return handleUnauthorized(res.error);
+            throw new Error((res && res.error) || 'Could not delete package.');
+          }
+          if (state.catalog && Array.isArray(res.featuredProducts)) {
+            state.catalog.featuredProducts = res.featuredProducts;
+          }
+          renderCatalog();
+          $('featured-modal').classList.add('hidden');
+          showToast('Package deleted');
+        } catch (err) {
+          btn.disabled = false;
+          $('featured-form-error').textContent = err.message;
+          $('featured-form-error').classList.remove('hidden');
+        }
+      }, 1500);
+    };
+    const cancelHold = () => {
+      clearTimeout(t);
+      btn.classList.remove('holding');
+    };
+    btn.addEventListener('pointerdown', startHold);
+    btn.addEventListener('pointerup', cancelHold);
+    btn.addEventListener('pointerleave', cancelHold);
+    btn.addEventListener('pointercancel', cancelHold);
   }
 
   // --- Product Editor ---
@@ -1418,6 +1687,69 @@
     });
     bindHoldToDeleteProduct();
 
+    $('add-featured-btn').addEventListener('click', () => openFeaturedModal(null));
+    $('featured-list').addEventListener('click', (e) => {
+      const target = e.target.closest('[data-fp-index]');
+      if (!target || !state.catalog) return;
+      const fp = state.catalog.featuredProducts[parseInt(target.dataset.fpIndex, 10)];
+      if (fp) openFeaturedModal(fp);
+    });
+    $('featured-form').addEventListener('submit', handleSaveFeatured);
+    $('fp-image-urls').addEventListener('input', renderFpThumbs);
+    $('fp-image-file').addEventListener('change', handleFpImageUpload);
+    $('fp-thumb-strip').addEventListener('click', (e) => {
+      const rm = e.target.closest('[data-fp-rm-img]');
+      if (!rm) return;
+      const idx = parseInt(rm.dataset.fpRmImg, 10);
+      const urls = $('fp-image-urls').value.split(',').map((u) => u.trim()).filter(Boolean);
+      urls.splice(idx, 1);
+      $('fp-image-urls').value = urls.join(', ');
+      renderFpThumbs();
+    });
+    $('fp-add-item-btn').addEventListener('click', () => {
+      if (!state.editingFeatured) return;
+      const id = $('fp-prod-select').value;
+      const qty = Math.max(1, parseInt($('fp-prod-qty').value, 10) || 1);
+      if (!id) return;
+      const existing = state.editingFeatured.items.find((it) => it.id === id);
+      if (existing) {
+        existing.qty += qty;
+      } else {
+        if (state.editingFeatured.items.length >= 20) {
+          showToast('Maximum 20 products per package');
+          return;
+        }
+        state.editingFeatured.items.push({ id, qty });
+      }
+      renderFpItems();
+    });
+    $('fp-items-list').addEventListener('click', (e) => {
+      const rm = e.target.closest('[data-fp-rm-idx]');
+      if (!rm || !state.editingFeatured) return;
+      state.editingFeatured.items.splice(parseInt(rm.dataset.fpRmIdx, 10), 1);
+      renderFpItems();
+    });
+    $('fp-items-list').addEventListener('input', (e) => {
+      const input = e.target.closest('[data-fp-qty-idx]');
+      if (!input || !state.editingFeatured) return;
+      const idx = parseInt(input.dataset.fpQtyIdx, 10);
+      const q = Math.max(1, parseInt(input.value, 10) || 1);
+      if (state.editingFeatured.items[idx]) {
+        state.editingFeatured.items[idx].qty = q;
+        const regular = calcPackageRegularPrice(state.editingFeatured.items);
+        const active = $('fp-discount-active').checked;
+        const type = $('fp-discount-type').value;
+        const val = Math.max(0, Number($('fp-discount-value').value) || 0);
+        const finalPrice = active ? Math.max(0, type === 'percentage' ? regular * (1 - val / 100) : regular - val) : regular;
+        $('fp-price-summary').innerHTML = `<span>Regular: <strong>${escapeHtml(formatCurrency(regular))}</strong></span><span>Final: <strong>${escapeHtml(formatCurrency(finalPrice))}</strong></span>`;
+      }
+    });
+    ['fp-discount-active', 'fp-discount-type', 'fp-discount-value'].forEach((id) => {
+      $(id).addEventListener('input', renderFpItems);
+      $(id).addEventListener('change', renderFpItems);
+    });
+    bindHoldToDeleteFeatured();
+
     $('status-chips').addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');
       if (!chip) return;
@@ -1462,10 +1794,15 @@
       if (e.target === $('product-modal')) $('product-modal').classList.add('hidden');
     });
 
+    $('featured-modal').addEventListener('click', (e) => {
+      if (e.target === $('featured-modal')) $('featured-modal').classList.add('hidden');
+    });
+
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         $('receipt-modal').classList.add('hidden');
         $('product-modal').classList.add('hidden');
+        $('featured-modal').classList.add('hidden');
       }
     });
 
