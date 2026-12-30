@@ -601,7 +601,7 @@
         return false;
       }
       if (!q) return true;
-      return [o.orderRef, o.name, o.contact, o.address, o.items, o.paymentStatus, o.adminNotes, o.customerNote]
+      return [o.orderRef, o.name, o.contact, o.address, o.items, o.paymentStatus, o.adminNotes, o.customerNote, o.paymentRef]
         .some((field) => String(field || '').toLowerCase().includes(q));
     });
   }
@@ -883,7 +883,16 @@
       <div class="detail-section">
         <div class="detail-section-head">
           <h3 class="detail-section-title">Payment receipt</h3>
+          ${order.stockDeducted ? `<span class="badge badge-completed"><span class="badge-dot"></span>Stock deducted</span>` : ''}
         </div>
+        ${order.paymentRef ? `
+          <div class="kv-row" style="margin-bottom:10px;">
+            <div>
+              <div class="kv-label">Payment reference #</div>
+              <div class="kv-val mono" style="font-weight:700;">${escapeHtml(order.paymentRef)}</div>
+            </div>
+            <button id="btn-copy-payref" type="button" class="btn btn-sm">Copy</button>
+          </div>` : ''}
         <div class="receipt-box">${receiptInner}</div>
         ${receiptActions}
       </div>
@@ -952,6 +961,9 @@
       copyText(msg, 'Update message');
     });
     $('btn-print-slip').addEventListener('click', () => printPackingSlip(order));
+
+    const copyPayRefBtn = $('btn-copy-payref');
+    if (copyPayRefBtn) copyPayRefBtn.addEventListener('click', () => copyText(order.paymentRef, 'Payment reference'));
 
     const loadRecBtn = $('btn-load-receipt');
     if (loadRecBtn) loadRecBtn.addEventListener('click', () => loadReceipt(order, true));
@@ -1070,11 +1082,20 @@
       order.paymentStatus = res.paymentStatus || newStatus;
       order.adminNotes = res.adminNotes !== undefined ? res.adminNotes : adminNotes;
       order.customerNote = res.customerNote !== undefined ? res.customerNote : customerNote;
+      if (typeof res.stockDeducted === 'boolean') order.stockDeducted = res.stockDeducted;
       order.updatedAt = res.updatedAt || new Date().toISOString();
       state.summary = null; // recompute immediately from updated local state
       saveCache();
       renderOrdersAll();
-      showToast('Order updated');
+      if (res.stockAction === 'deducted') {
+        state.catalog = null; // force fresh stock counts on next Catalog view
+        showToast('Order updated — stock deducted');
+      } else if (res.stockAction === 'restored') {
+        state.catalog = null;
+        showToast('Order updated — stock restored');
+      } else {
+        showToast('Order updated');
+      }
     } catch (err) {
       showToast('Save failed: ' + err.message);
     } finally {
@@ -1139,7 +1160,7 @@
       showToast('No orders to export');
       return;
     }
-    const headers = ['Timestamp', 'Order Ref', 'Customer Name', 'Contact', 'Address', 'Items', 'Total (PHP)', 'Status', 'Screenshot URL', 'Admin Notes', 'Updated At'];
+    const headers = ['Timestamp', 'Order Ref', 'Customer Name', 'Contact', 'Address', 'Items', 'Total (PHP)', 'Status', 'Payment Ref', 'Screenshot URL', 'Admin Notes', 'Customer Note', 'Updated At'];
     const lines = [headers.map(csvCell).join(',')];
     rows.forEach((o) => {
       lines.push([
@@ -1151,8 +1172,10 @@
         o.items,
         Number(o.totalFee || 0).toFixed(2),
         o.paymentStatus,
+        o.paymentRef || '',
         o.screenshotUrl,
         o.adminNotes || '',
+        o.customerNote || '',
         o.updatedAt || ''
       ].map(csvCell).join(','));
     });
