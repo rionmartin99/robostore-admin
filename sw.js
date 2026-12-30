@@ -1,9 +1,9 @@
-const CACHE_NAME = 'robostore-admin-v7';
+const CACHE_NAME = 'robostore-admin-v8';
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=8',
+  './app.js?v=8',
   './manifest.webmanifest',
   './icons/logo.webp',
   './icons/icon-192.png',
@@ -38,14 +38,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML, CSS, JS, and manifest so updates stay synchronized immediately
+  // Network-first with HTTP revalidation so GitHub Pages max-age never serves stale HTML/CSS/JS
   const isCodeAsset = req.mode === 'navigate'
     || /\.(html|css|js|webmanifest)$/i.test(url.pathname)
     || url.pathname.endsWith('/');
 
   if (isCodeAsset) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
