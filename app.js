@@ -16,6 +16,15 @@
     'Refunded'
   ];
 
+  const THEME_PRESETS = [
+    { id: 'slate-gold',       name: 'Slate & Gold',       bg: '#0f172a', surface: '#1e293b', accent: '#facc15' },
+    { id: 'daylight-cobalt',  name: 'Daylight Cobalt',    bg: '#f6f7f9', surface: '#ffffff', accent: '#1d4ed8' },
+    { id: 'emerald-lab',      name: 'Emerald Lab',        bg: '#f4f7f5', surface: '#ffffff', accent: '#047857' },
+    { id: 'ocean-dark',       name: 'Ocean Dark',         bg: '#0b1929', surface: '#132a42', accent: '#38bdf8' },
+    { id: 'crimson-workshop', name: 'Crimson Workshop',   bg: '#f8f7f7', surface: '#ffffff', accent: '#b91c1c' },
+    { id: 'graphite-amber',   name: 'Graphite & Amber',   bg: '#171717', surface: '#262626', accent: '#f59e0b' }
+  ];
+
   const state = {
     token: '',
     version: '2.0.0',
@@ -37,6 +46,8 @@
     editingFeatured: null, // { rowNumber, originalTitle, items: [{id, qty}] }
     uploadingFpImage: false,
     uploadingQrImage: false,
+    uploadingBrandIcon: false,
+    selectedThemePreset: 'slate-gold',
     autoRefresh: localStorage.getItem(STORAGE_AUTO_REFRESH) !== '0',
     autoRefreshTimer: null,
     deferredInstall: null,
@@ -923,11 +934,12 @@
       });
     }
     $('btn-copy-update-msg').addEventListener('click', () => {
+      const storeLabel = (state.catalog && state.catalog.sellerInfo && state.catalog.sellerInfo.storeName) || 'RoboStore';
       const firstName = String(order.name || '').trim().split(' ')[0] || 'there';
       const note = order.customerNote ? ` Update: ${order.customerNote}` : '';
       const msg = order.paymentStatus === 'Pending Payment'
-        ? `Hi ${firstName}, your RoboStore order ${order.orderRef} (${formatCurrency(order.totalFee)}) is waiting for payment confirmation. Please upload your receipt to proceed.`
-        : `Hi ${firstName}, your RoboStore order ${order.orderRef} is now marked ${order.paymentStatus}.${note} Thank you!`;
+        ? `Hi ${firstName}, your ${storeLabel} order ${order.orderRef} (${formatCurrency(order.totalFee)}) is waiting for payment confirmation. Please upload your receipt to proceed.`
+        : `Hi ${firstName}, your ${storeLabel} order ${order.orderRef} is now marked ${order.paymentStatus}.${note} Thank you!`;
       copyText(msg, 'Update message');
     });
     $('btn-print-slip').addEventListener('click', () => printPackingSlip(order));
@@ -998,10 +1010,11 @@
         <td><span class="slip-check"></span>${escapeHtml(it.name)}</td>
         <td style="text-align:right;font-family:var(--font-mono);font-weight:700;">x${escapeHtml(it.qty)}</td>
       </tr>`).join('');
+    const storeLabel = (state.catalog && state.catalog.sellerInfo && state.catalog.sellerInfo.storeName) || 'RoboStore';
     $('packing-slip-print').innerHTML = `
       <div class="slip-header">
         <div>
-          <h1 class="slip-title">RoboStore Packing Slip</h1>
+          <h1 class="slip-title">${escapeHtml(storeLabel)} Packing Slip</h1>
           <div>${escapeHtml(formatDateFull(order.timestamp))}</div>
         </div>
         <div style="text-align:right;">
@@ -1825,7 +1838,25 @@
     }).join('');
   }
 
+  function renderThemeSwatches() {
+    const grid = $('theme-preset-grid');
+    if (!grid) return;
+    grid.innerHTML = THEME_PRESETS.map((t) => {
+      const active = state.selectedThemePreset === t.id;
+      return `
+        <button type="button" class="theme-swatch-btn ${active ? 'active' : ''}" role="radio" aria-checked="${active}" data-theme-id="${escapeHtml(t.id)}">
+          <span class="theme-swatch-dots" aria-hidden="true">
+            <span style="background:${t.bg}"></span>
+            <span style="background:${t.surface}"></span>
+            <span style="background:${t.accent}"></span>
+          </span>
+          <span>${escapeHtml(t.name)}</span>
+        </button>`;
+    }).join('');
+  }
+
   function renderSellerInfoForm() {
+    renderThemeSwatches();
     if (!state.catalog || !state.catalog.sellerInfo) return;
     const s = state.catalog.sellerInfo;
     const qrRaw = s.rawQrCodeUrl || s.qrCodeUrl || '';
@@ -1835,6 +1866,82 @@
     $('seller-acct-num-input').value = s.accountNumber || '';
     $('seller-acct-name-input').value = s.accountName || '';
     $('seller-contact-input').value = s.contactNumber || '';
+
+    const iconRaw = s.rawStoreIconUrl || s.storeIconUrl || '';
+    $('brand-icon-url').value = iconRaw;
+    $('brand-icon-preview').src = iconRaw ? previewDriveUrl(iconRaw) : './icons/logo.webp';
+    $('brand-name-input').value = s.storeName || '';
+    $('brand-tagline-input').value = s.storeTagline || '';
+    state.selectedThemePreset = THEME_PRESETS.some((t) => t.id === s.themePreset) ? s.themePreset : 'slate-gold';
+    renderThemeSwatches();
+  }
+
+  async function handleBrandIconUpload(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    state.uploadingBrandIcon = true;
+    $('brand-icon-upload-label').textContent = 'Uploading...';
+    $('save-branding-btn').disabled = true;
+    try {
+      const compressed = await compressImageToBase64(file, 512, 0.9);
+      $('brand-icon-preview').src = compressed.dataUrl;
+      const res = await apiPost('adminUploadProductImage', {
+        productId: 'store_logo',
+        fileName: 'store_logo.' + (compressed.fileType === 'image/png' ? 'png' : 'jpg'),
+        fileType: compressed.fileType,
+        base64Data: compressed.base64Data
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Upload failed.');
+      }
+      $('brand-icon-url').value = res.imageUrl;
+      $('brand-icon-preview').src = safeUrl(res.imageUrl);
+      showToast('Logo uploaded — tap Save branding');
+    } catch (err) {
+      showToast('Logo upload failed: ' + err.message);
+    } finally {
+      $('brand-icon-upload-label').textContent = 'Upload logo';
+      $('save-branding-btn').disabled = false;
+      state.uploadingBrandIcon = false;
+      $('brand-icon-file').value = '';
+    }
+  }
+
+  async function handleSaveBranding(e) {
+    e.preventDefault();
+    if (state.uploadingBrandIcon) return;
+    const msg = $('branding-msg');
+    msg.className = 'alert hidden';
+    const btn = $('save-branding-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+
+    const sellerInfo = {
+      storeName: $('brand-name-input').value.trim(),
+      storeTagline: $('brand-tagline-input').value.trim(),
+      storeIconUrl: $('brand-icon-url').value.trim(),
+      themePreset: state.selectedThemePreset || 'slate-gold'
+    };
+
+    try {
+      const res = await apiPost('adminSaveSellerInfo', { sellerInfo });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not save branding.');
+      }
+      if (!state.catalog) state.catalog = { products: [], featuredProducts: [], sellerInfo: {} };
+      state.catalog.sellerInfo = Object.assign({}, state.catalog.sellerInfo || {}, res.sellerInfo || sellerInfo);
+      msg.textContent = 'Store branding saved. Visitors will see the updated name, logo, and theme on next load.';
+      msg.className = 'alert alert-info';
+      showToast('Branding saved');
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = 'alert alert-error';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Save branding';
+    }
   }
 
   async function handleSellerQrUpload(e) {
@@ -2071,6 +2178,22 @@
       $('seller-qr-preview').src = './icons/logo.webp';
     });
     $('seller-qr-file').addEventListener('change', handleSellerQrUpload);
+
+    renderThemeSwatches();
+    $('theme-preset-grid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-theme-id]');
+      if (!btn) return;
+      state.selectedThemePreset = btn.dataset.themeId || 'slate-gold';
+      renderThemeSwatches();
+    });
+    $('branding-form').addEventListener('submit', handleSaveBranding);
+    $('brand-icon-url').addEventListener('input', (e) => {
+      $('brand-icon-preview').src = e.target.value.trim() ? previewDriveUrl(e.target.value) : './icons/logo.webp';
+    });
+    $('brand-icon-preview').addEventListener('error', () => {
+      $('brand-icon-preview').src = './icons/logo.webp';
+    });
+    $('brand-icon-file').addEventListener('change', handleBrandIconUpload);
 
     $('status-chips').addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');

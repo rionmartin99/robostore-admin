@@ -1855,6 +1855,62 @@ a:hover {
   }
 }
 
+/* Theme Preset Swatches */
+.theme-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.theme-swatch-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.theme-swatch-btn:hover {
+  background: var(--surface-hover);
+  border-color: #bfc5d0;
+}
+
+.theme-swatch-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  font-weight: 600;
+}
+
+.theme-swatch-dots {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+}
+
+.theme-swatch-dots span {
+  width: 11px;
+  height: 20px;
+  display: block;
+}
+
+@media (max-width: 420px) {
+  .theme-preset-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Lightbox Modal */
 .modal {
   position: fixed;
