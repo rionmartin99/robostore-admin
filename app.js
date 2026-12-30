@@ -29,6 +29,8 @@
     receiptCache: new Map(), // orderRef -> { dataUrl, fileUrl, fileName, tooLarge, size, error }
     catalog: null,
     catalogSearch: '',
+    editingProductId: '',
+    uploadingImage: false,
     deferredInstall: null,
     isOffline: !navigator.onLine,
     holdTimer: null
@@ -1012,29 +1014,38 @@
     const q = state.catalogSearch.trim().toLowerCase();
     const list = state.catalog.products.filter((p) => {
       if (!q) return true;
-      return String(p.name || '').toLowerCase().includes(q) || String(p.id || '').toLowerCase().includes(q);
+      return String(p.name || '').toLowerCase().includes(q)
+        || String(p.id || '').toLowerCase().includes(q)
+        || String(p.description || '').toLowerCase().includes(q);
     });
-    $('catalog-meta').textContent = `${list.length} of ${state.catalog.products.length} products (edit in Google Sheet)`;
-    $('catalog-tbody').innerHTML = list.map((p) => {
-      const img = safeUrl(p.imageUrl);
-      const thumb = img
-        ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
-        : `<div class="prod-thumb" aria-hidden="true"></div>`;
-      return `
-        <tr>
-          <td>
-            <div class="prod-cell">
-              ${thumb}
-              <div style="min-width:0;">
-                <div style="font-weight:600;color:var(--ink);">${escapeHtml(p.name || 'Untitled')}</div>
-                <div style="font-size:12px;color:var(--ink-muted);max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
+    $('catalog-meta').textContent = `${list.length} of ${state.catalog.products.length} products`;
+    if (list.length === 0) {
+      $('catalog-tbody').innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--ink-muted);padding:28px 14px;">${q ? 'No matching products.' : 'No products yet. Click "Add product" to create one.'}</td></tr>`;
+    } else {
+      $('catalog-tbody').innerHTML = list.map((p) => {
+        const img = safeUrl(p.imageUrl);
+        const thumb = img
+          ? `<img src="${escapeHtml(img)}" alt="" class="prod-thumb" loading="lazy">`
+          : `<div class="prod-thumb" aria-hidden="true"></div>`;
+        return `
+          <tr class="catalog-row" data-prod-id="${escapeHtml(p.id)}">
+            <td>
+              <div class="prod-cell">
+                ${thumb}
+                <div style="min-width:0;">
+                  <div style="font-weight:600;color:var(--ink);">${escapeHtml(p.name || 'Untitled')}</div>
+                  <div style="font-size:12px;color:var(--ink-muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.description || '')}</div>
+                </div>
               </div>
-            </div>
-          </td>
-          <td class="hide-sm mono" style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(p.id)}</td>
-          <td class="num tabular" style="font-weight:600;white-space:nowrap;text-align:right;">${escapeHtml(formatCurrency(p.price))}</td>
-        </tr>`;
-    }).join('');
+            </td>
+            <td class="hide-sm mono" style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(p.id)}</td>
+            <td class="num tabular" style="font-weight:600;white-space:nowrap;text-align:right;">${escapeHtml(formatCurrency(p.price))}</td>
+            <td style="text-align:right;">
+              <button type="button" class="btn btn-sm edit-prod-btn" data-prod-id="${escapeHtml(p.id)}">Edit</button>
+            </td>
+          </tr>`;
+      }).join('');
+    }
 
     const fp = state.catalog.featuredProducts || [];
     const fpPanel = $('featured-panel');
@@ -1053,6 +1064,235 @@
     } else {
       fpPanel.classList.add('hidden');
     }
+  }
+
+  // --- Product Editor ---
+  function previewDriveUrl(url) {
+    const s = String(url || '').trim();
+    if (!s) return './icons/logo.webp';
+    if (s.includes('drive.google.com')) {
+      const m1 = s.match(/\/file\/d\/([a-zA-Z0-9_-]{15,})/);
+      const m2 = s.match(/[?&]id=([a-zA-Z0-9_-]{15,})/);
+      const fid = (m1 && m1[1]) || (m2 && m2[1]);
+      if (fid) return `https://drive.google.com/thumbnail?id=${fid}&sz=w1000`;
+    }
+    return safeUrl(s) || './icons/logo.webp';
+  }
+
+  function openProductModal(product) {
+    const isEdit = Boolean(product && product.id);
+    state.editingProductId = isEdit ? product.id : '';
+    $('product-modal-title').textContent = isEdit ? 'Edit product' : 'Add product';
+    $('prod-save-btn').textContent = isEdit ? 'Save changes' : 'Add product';
+    $('product-form-error').classList.add('hidden');
+    $('product-form-error').textContent = '';
+
+    $('prod-id').value = isEdit ? product.id : '';
+    $('prod-name').value = isEdit ? (product.name || '') : '';
+    $('prod-price').value = isEdit ? Number(product.price || 0).toFixed(2) : '';
+    $('prod-desc').value = isEdit ? (product.description || '') : '';
+    const imgVal = isEdit ? (product.rawImageUrl || product.imageUrl || '') : '';
+    $('prod-image-url').value = imgVal;
+    $('prod-img-preview').src = previewDriveUrl(imgVal);
+    $('prod-image-file').value = '';
+    $('prod-upload-label').textContent = 'Upload image';
+    $('prod-upload-hint').textContent = 'Saves to Drive (Product_Images)';
+
+    const delBtn = $('prod-delete-btn');
+    delBtn.classList.toggle('hidden', !isEdit);
+    delBtn.disabled = false;
+    delBtn.classList.remove('holding');
+
+    $('product-modal').classList.remove('hidden');
+    setTimeout(() => $('prod-name').focus(), 40);
+  }
+
+  function compressImageToBase64(file, maxDim = 1200, quality = 0.84) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read image file.'));
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Invalid image file.'));
+        img.onload = () => {
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          const outType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+          const dataUrl = canvas.toDataURL(outType, outType === 'image/jpeg' ? quality : undefined);
+          resolve({
+            base64Data: dataUrl.split(',')[1],
+            fileType: outType,
+            dataUrl
+          });
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleProductImageUpload(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      showToast('Please select an image file');
+      return;
+    }
+
+    state.uploadingImage = true;
+    const label = $('prod-upload-label');
+    const hint = $('prod-upload-hint');
+    const saveBtn = $('prod-save-btn');
+    label.textContent = 'Uploading...';
+    hint.textContent = 'Compressing and uploading to Drive...';
+    saveBtn.disabled = true;
+    $('product-form-error').classList.add('hidden');
+
+    try {
+      const compressed = await compressImageToBase64(file);
+      $('prod-img-preview').src = compressed.dataUrl;
+      const res = await apiPost('adminUploadProductImage', {
+        productId: $('prod-id').value.trim() || $('prod-name').value.trim() || 'product',
+        fileName: file.name.replace(/\.[^.]+$/, '') + (compressed.fileType === 'image/png' ? '.png' : '.jpg'),
+        fileType: compressed.fileType,
+        base64Data: compressed.base64Data
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Upload failed.');
+      }
+      $('prod-image-url').value = res.imageUrl;
+      $('prod-img-preview').src = safeUrl(res.imageUrl);
+      hint.textContent = 'Uploaded to Drive';
+      showToast('Image uploaded');
+    } catch (err) {
+      hint.textContent = 'Upload failed';
+      $('product-form-error').textContent = err.message;
+      $('product-form-error').classList.remove('hidden');
+    } finally {
+      label.textContent = 'Upload image';
+      saveBtn.disabled = false;
+      state.uploadingImage = false;
+    }
+  }
+
+  async function handleSaveProduct(e) {
+    e.preventDefault();
+    if (state.uploadingImage) return;
+
+    const errEl = $('product-form-error');
+    errEl.classList.add('hidden');
+
+    const name = $('prod-name').value.trim();
+    const priceRaw = $('prod-price').value.trim();
+    const price = Number(priceRaw);
+    const id = $('prod-id').value.trim();
+    const description = $('prod-desc').value.trim();
+    const imageUrl = $('prod-image-url').value.trim();
+
+    if (!name) {
+      errEl.textContent = 'Enter a product name.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    if (priceRaw === '' || isNaN(price) || price < 0) {
+      errEl.textContent = 'Enter a valid non-negative price.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('prod-save-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+
+    try {
+      const res = await apiPost('adminSaveProduct', {
+        originalId: state.editingProductId,
+        product: { id, name, description, price, imageUrl }
+      });
+      if (!res || !res.ok) {
+        if (res && res.unauthorized) return handleUnauthorized(res.error);
+        throw new Error((res && res.error) || 'Could not save product.');
+      }
+
+      if (!state.catalog) state.catalog = { products: [], featuredProducts: [], sellerInfo: {} };
+      const saved = res.product;
+      if (state.editingProductId) {
+        const idx = state.catalog.products.findIndex((p) => p.id === state.editingProductId);
+        if (idx !== -1) state.catalog.products[idx] = saved;
+        else state.catalog.products.push(saved);
+      } else {
+        state.catalog.products.push(saved);
+      }
+      state.catalog.products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      $('nav-catalog-count').textContent = String(state.catalog.products.length);
+      renderCatalog();
+      $('product-modal').classList.add('hidden');
+      showToast(res.mode === 'updated' ? 'Product updated' : 'Product added');
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = state.editingProductId ? 'Save changes' : 'Add product';
+    }
+  }
+
+  function bindHoldToDeleteProduct() {
+    const btn = $('prod-delete-btn');
+    if (!btn) return;
+    let prodHoldTimer = null;
+    const startHold = (ev) => {
+      if (ev.button && ev.button !== 0) return;
+      if (!state.editingProductId) return;
+      clearTimeout(prodHoldTimer);
+      btn.classList.add('holding');
+      prodHoldTimer = setTimeout(async () => {
+        btn.classList.remove('holding');
+        btn.disabled = true;
+        const targetId = state.editingProductId;
+        try {
+          const res = await apiPost('adminDeleteProduct', { id: targetId });
+          if (!res || !res.ok) {
+            if (res && res.unauthorized) return handleUnauthorized(res.error);
+            throw new Error((res && res.error) || 'Could not delete product.');
+          }
+          if (state.catalog) {
+            state.catalog.products = state.catalog.products.filter((p) => p.id !== targetId);
+            $('nav-catalog-count').textContent = String(state.catalog.products.length);
+            renderCatalog();
+          }
+          $('product-modal').classList.add('hidden');
+          showToast('Product deleted');
+        } catch (err) {
+          btn.disabled = false;
+          $('product-form-error').textContent = err.message;
+          $('product-form-error').classList.remove('hidden');
+        }
+      }, 1500);
+    };
+    const cancelHold = () => {
+      clearTimeout(prodHoldTimer);
+      btn.classList.remove('holding');
+    };
+    btn.addEventListener('pointerdown', startHold);
+    btn.addEventListener('pointerup', cancelHold);
+    btn.addEventListener('pointerleave', cancelHold);
+    btn.addEventListener('pointercancel', cancelHold);
   }
 
   // --- Tabs ---
@@ -1132,6 +1372,23 @@
       renderCatalog();
     });
 
+    $('add-product-btn').addEventListener('click', () => openProductModal(null));
+    $('product-form').addEventListener('submit', handleSaveProduct);
+    $('prod-image-file').addEventListener('change', handleProductImageUpload);
+    $('prod-image-url').addEventListener('input', (e) => {
+      $('prod-img-preview').src = previewDriveUrl(e.target.value);
+    });
+    $('prod-img-preview').addEventListener('error', () => {
+      $('prod-img-preview').src = './icons/logo.webp';
+    });
+    $('catalog-tbody').addEventListener('click', (e) => {
+      const target = e.target.closest('[data-prod-id]');
+      if (!target || !state.catalog) return;
+      const prod = state.catalog.products.find((p) => p.id === target.dataset.prodId);
+      if (prod) openProductModal(prod);
+    });
+    bindHoldToDeleteProduct();
+
     $('status-chips').addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');
       if (!chip) return;
@@ -1172,9 +1429,14 @@
       if (e.target === $('receipt-modal')) $('receipt-modal').classList.add('hidden');
     });
 
+    $('product-modal').addEventListener('click', (e) => {
+      if (e.target === $('product-modal')) $('product-modal').classList.add('hidden');
+    });
+
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         $('receipt-modal').classList.add('hidden');
+        $('product-modal').classList.add('hidden');
       }
     });
 
